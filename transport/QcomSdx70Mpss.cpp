@@ -31,6 +31,7 @@
 #include "QcomSdx70Assign.h"
 #include "QcomSdx70LowMeta.h"
 #include "QcomSdx70Power.h"
+#include "QcomSdx70TxQueue.h"
 #include "QcomMdt.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -370,27 +371,21 @@ struct RadioPeer { uint32_t node, port; uint16_t txn; bool waiting; };
 static RadioPeer radioPeers[4]; /* 0=DMS(2), 1=UIM(11), 2=NAS(3), 3=WDS(1) */
 static RadioPeer onlinePeer;
 
-/* Bounded 64-slot TX queue for GLINK IPCRTR */
-struct TxEntry {
-    uint32_t type, local, node, port, len;
-    uint64_t enq_ms;     /* when the entry was queued, to age out a destination whose flow is dead */
-    uint8_t data[QCOM_SDX70_IPCRTR_INTENT_SIZE];
-};
-static TxEntry *gTxQueue;
-static TxEntry gTxScratch; /* Avoid ~17.4 KiB stack frame when flushTxQueue inlines into mpssWorkerMain. */
-static uint32_t gTxHead, gTxCount;
-static uint32_t gTxStaleDrops, gTxBlockLogs;
-static uint32_t gTxBlockPort, gTxBlockLocal;
-static uint64_t gTxBlockAtMs;
+/* Bounded 64-slot non-HoL per-destination TX queue for GLINK IPCRTR */
+static QcomSdx70TxEntry *gTxQueue;
+static QcomSdx70TxEntry gTxScratch; /* Avoid ~17.4 KiB stack frame when flushTxQueue inlines into mpssWorkerMain. */
+static QcomSdx70TxQueue gTxState;
+static uint32_t gTxQueued; /* Total queued entries (atomic, for diagnostics & IMS headroom). */
+static uint32_t gTxCount;  /* Runnable (non-flow-blocked) TX count remaining after flushTxQueue(). */
 
 static uint32_t drainTxQueue()
 {
     if (!gTxLock) return 0u;
     IOLockLock(gTxLock);
-    const uint32_t drained = gTxCount;
-    gTxHead = 0u;
-    __atomic_store_n(&gTxCount, 0u, __ATOMIC_RELEASE);
+    const uint32_t drained = qcom_sdx70_txq_drain(&gTxState);
+    __atomic_store_n(&gTxQueued, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(gTxLock);
+    gTxCount = 0u;
     return drained;
 }
 
@@ -1131,56 +1126,51 @@ static int coldBootMpssAndIpa(const QcomSmem *smem, const QcomSmemPartition *mps
 static int qrtrEmit(uint32_t type, uint32_t local, uint32_t node, uint32_t port,
                     const uint8_t *body, uint32_t len)
 {
-    if (!gTxQueue || !gTxLock || len > QCOM_SDX70_IPCRTR_INTENT_SIZE)
+    if (!gTxQueue || !gTxLock || len > QCOM_SDX70_TX_PAYLOAD_MAX)
         return EMSGSIZE;
     IOLockLock(gTxLock);
     if (!qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE))) {
         IOLockUnlock(gTxLock);
         return ENETDOWN;
     }
-    if (gTxCount >= QCOM_SDX70_TX_QUEUE_SLOTS) {
+    const int qrc = qcom_sdx70_txq_enqueue(&gTxState, type, local, node, port, body, len);
+    if (qrc != QCOM_SDX70_TXQ_OK) {
         IOLockUnlock(gTxLock);
-        return EAGAIN;
+        return qrc == QCOM_SDX70_TXQ_EMSGSIZE ? EMSGSIZE : EAGAIN;
     }
-    TxEntry &e = gTxQueue[(gTxHead + gTxCount) % QCOM_SDX70_TX_QUEUE_SLOTS];
-    e.type = type; e.local = local; e.node = node; e.port = port; e.len = len;
-    e.enq_ms = mft_ms64();
-    if (len && body) memcpy(e.data, body, len);
-    __atomic_store_n(&gTxCount, gTxCount + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTxQueued, gTxState.count, __ATOMIC_RELEASE);
     IOLockUnlock(gTxLock);
     wake(kEvSend);
     return 0;
 }
 
-static void basebandQrtrSend(uint32_t local, uint32_t node, uint32_t port,
-                             const void *msg, uint32_t len)
+static int basebandQrtrSend(uint32_t local, uint32_t node, uint32_t port,
+                            const void *msg, uint32_t len)
 {
     const int rc = qrtrEmit(QCOM_QRTR_DATA, local, node, port,
                             static_cast<const uint8_t *>(msg), len);
-    if (rc) {
-        static uint32_t fails;
-        if (fails++ < 32u)
-            printf("COACHZ qrtr: host send local 0x%x node %u port %u len %u refused rc=%d (fails %u)\n",
-                   local, node, port, len, rc, fails);
-    }
+    return rc ? (rc > 0 ? -rc : rc) : 0;
 }
 
 static int basebandQrtrDelClient(uint32_t local)
 {
-    uint8_t ctrl[20] = {};
-    ctrl[0] = QCOM_QRTR_DEL_CLIENT;
+    /* Match Linux net/qrtr/af_qrtr.c (qrtr_port_remove + qrtr_node_enqueue):
+     * zeroed 20-byte body {DEL_CLIENT, local_node, local_port}, header
+     * src_port = local, dst_node = remote_node once known, dst_port = QRTR_PORT_CTRL. */
+    uint8_t ctrl[QRTR_CTRL_LEN] = {};
+    ctrl[0] = uint8_t(QCOM_QRTR_DEL_CLIENT);
     ctrl[4] = uint8_t(kLocalNode);
-    ctrl[8] = uint8_t(local); ctrl[9] = uint8_t(local >> 8);
-    ctrl[10] = uint8_t(local >> 16); ctrl[11] = uint8_t(local >> 24);
-    /* Linux sends DEL_CLIENT from the closed client port, not the control port. */
-    const int rc = qrtrEmit(QCOM_QRTR_DEL_CLIENT, local,
-                            QCOM_QRTR_NODE_BROADCAST, QCOM_QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
-    if (rc) {
-        static uint32_t fails;
-        if (fails++ < 16u)
-            printf("COACHZ qrtr: del_client port 0x%x failed rc=%d\n", local, rc);
-    }
-    return rc;
+    ctrl[5] = uint8_t(kLocalNode >> 8);
+    ctrl[6] = uint8_t(kLocalNode >> 16);
+    ctrl[7] = uint8_t(kLocalNode >> 24);
+    ctrl[8] = uint8_t(local);
+    ctrl[9] = uint8_t(local >> 8);
+    ctrl[10] = uint8_t(local >> 16);
+    ctrl[11] = uint8_t(local >> 24);
+    const uint32_t dstNode = gQrtr.remote_node_known ? gQrtr.remote_node : gRemoteNode;
+    const int rc = qrtrEmit(QCOM_QRTR_DEL_CLIENT, local, dstNode, QCOM_QRTR_PORT_CTRL,
+                            ctrl, sizeof(ctrl));
+    return rc ? (rc > 0 ? -rc : rc) : 0;
 }
 
 static bool smmuLockBridge(void *) { return gCfg.smmu.lock ? gCfg.smmu.lock(gCfg.smmu.context) : true; }
@@ -2212,7 +2202,7 @@ static void syncDiagAndPublish(bool force)
                              gSlave,
                              __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE),
                              gGlink.broken,
-                             __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gTxQueued, __ATOMIC_ACQUIRE),
                              gLastGlinkSendRc,
                              gGlink.rx_messages,
                              gGlink.tx_messages,
@@ -2504,11 +2494,11 @@ static int qrtrLinkSend(void *, uint32_t, uint32_t, uint32_t, const void *pkt, u
 {
     if (!gIpcrtrCh) {
         gLastGlinkSendRc = QcomGlinkNotOpen;
-        return -1;
+        return QRTR_SEND_LINK_BUSY;
     }
     const int rc = qcom_glink_send(&gGlink, gIpcrtrCh, pkt, len);
     gLastGlinkSendRc = rc;
-    return rc == QcomGlinkOk ? 0 : -1;
+    return rc == QcomGlinkOk ? 0 : QRTR_SEND_LINK_BUSY;
 }
 
 static int tftpSendBridge(void *, uint32_t local, uint32_t node, uint32_t port,
@@ -2820,26 +2810,6 @@ static void ipaInitReply(uint32_t src_node, uint32_t src_port, const uint8_t *bo
 
 static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
 {
-    /* Map every modem QRTR service to its current port: the port numbers are allocated per modem boot
-       and the flow-control logs name only the port. */
-    {
-        struct SeenServer { uint32_t svc, inst, node, port; };
-        static SeenServer seen[128];
-        static unsigned seenCount, loggedCount;
-        bool known = false;
-        for (unsigned i = 0; i < seenCount; ++i)
-            if (seen[i].svc == svc && seen[i].inst == inst && seen[i].node == node && seen[i].port == port) {
-                known = true;
-                break;
-            }
-        if (!known) {
-            if (seenCount < 128u) seen[seenCount++] = { svc, inst, node, port };
-            if (loggedCount < 160u) {
-                loggedCount++;
-                IOLog("[sdx70] QRTR server svc=0x%x inst=0x%x node=%u port=%u\n", svc, inst, node, port);
-            }
-        }
-    }
     if (gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
         node != QCOM_QRTR_NODE_BROADCAST && node != kLocalNode)
         gRemoteNode = node;
@@ -2890,11 +2860,6 @@ static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uin
 
 static void onQrtrDelServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
 {
-    {
-        static unsigned delLogs;
-        if (delLogs++ < 64u)
-            IOLog("[sdx70] QRTR del_server svc=0x%x inst=0x%x node=%u port=%u\n", svc, inst, node, port);
-    }
     for (unsigned i = 0; i < 4u; ++i) {
         if (svc == marble_radio_queries[i].service &&
             radioPeers[i].node == node && radioPeers[i].port == port)
@@ -2982,7 +2947,7 @@ static void onQrtrData(void *, uint32_t dst_port, uint32_t src_node, uint32_t sr
             native_radio_online[2] = rc;
             onlinePeer.waiting = false;
             IOLog("[sdx70] radio online rx attempt=%u rc=%d\n", unsigned(onlinePeer.txn), rc);
-            basebandQrtrDelClient(kRadioPort + 4u);
+            (void)basebandQrtrDelClient(kRadioPort + 4u);
         }
         return;
     }
@@ -3115,7 +3080,10 @@ static void onGlinkState(void *, QcomGlinkChannel *, int up)
 
 static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t len)
 {
+    const uint32_t resumesBefore = gQrtr.resumes_received;
     qrtr_receive(&gQrtr, data, len);
+    if (gQrtr.resumes_received != resumesBefore)
+        wake(kEvSend);
 }
 
 /* After an MPSS fatal the modem reboots from Sahara with fresh GLINK FIFOs.
@@ -3141,82 +3109,59 @@ static void resetGlinkForRecovery(const char *why)
           why ? why : "fatal-recovery", gIpcrtrCh ? 1 : 0);
 }
 
-/* One destination at its credit high watermark must not block the shared TX queue: it is skipped and
-   rotated behind the other destinations, and its stale entries are dropped. If its RESUME_TX never comes
-   (the peer's port stopped reading), qrtr_flow_tick releases the credit so a later packet asks again. */
-#define QRTR_FLOW_STALL_MS 2000ull
-#define TX_ENTRY_STALE_MS  3000ull
-#define TX_FLUSH_SCAN_MAX  16u
-
 static void flushTxQueue()
 {
-    if (!gTxQueue || !gTxLock) return;
+    if (!gTxQueue || !gTxLock) {
+        gTxCount = 0u;
+        return;
+    }
     if (qcom_sdx70_tx_should_drain(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE),
                                    __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE) ? uint8_t(1u) : uint8_t(0u),
                                    gGlink.broken ? uint8_t(1u) : uint8_t(0u))) {
         (void)drainTxQueue();
         return;
     }
-    const uint64_t now = mft_ms64();
-    qrtr_flow_tick(&gQrtr, now, QRTR_FLOW_STALL_MS);
-    IOLockLock(gTxLock);
-    uint32_t scanned = gTxCount < TX_FLUSH_SCAN_MAX ? gTxCount : TX_FLUSH_SCAN_MAX;
-    IOLockUnlock(gTxLock);
-    while (scanned-- && gTxQueue && gTxLock) {
+    QcomSdx70TxDest skipped[QCOM_SDX70_TX_QUEUE_SLOTS];
+    uint32_t skippedCount = 0u;
+    for (uint32_t iter = 0u; iter < QCOM_SDX70_TX_QUEUE_SLOTS * 2u; iter++) {
+        uint32_t pickPos = 0u;
         IOLockLock(gTxLock);
-        if (!gTxCount) { IOLockUnlock(gTxLock); break; }
-        gTxScratch = gTxQueue[gTxHead];
+        const int picked = qcom_sdx70_txq_pick_runnable(
+            &gTxState, &gQrtr, skipped, &skippedCount, QCOM_SDX70_TX_QUEUE_SLOTS,
+            &pickPos, &gTxScratch);
         IOLockUnlock(gTxLock);
-        int rc;
-        if (gTxScratch.type == QCOM_QRTR_DATA) {
-            const uint32_t pending = qrtr_flow_pending(&gQrtr, gTxScratch.node, gTxScratch.port);
-            if (pending != 0xffffffffu && pending >= QRTR_TX_FLOW_HIGH)
-                rc = QRTR_SEND_BLOCKED;
-            else
-                rc = qrtr_send_data(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.data, gTxScratch.len);
-        } else {
-            rc = qrtr_send_from(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.type, gTxScratch.data, gTxScratch.len);
-        }
+        if (!picked) break;
+
+        const int rc = (gTxScratch.type == QCOM_QRTR_DATA)
+            ? qrtr_send_data(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port,
+                             gTxScratch.data, gTxScratch.len)
+            : qrtr_send_from(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port,
+                             gTxScratch.type, gTxScratch.data, gTxScratch.len);
         if (rc == 0) {
             IOLockLock(gTxLock);
-            gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
-            __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
+            (void)qcom_sdx70_txq_remove_seq(&gTxState, pickPos, gTxScratch.seq);
+            __atomic_store_n(&gTxQueued, gTxState.count, __ATOMIC_RELEASE);
             IOLockUnlock(gTxLock);
-            continue;
-        }
-        if (rc == QRTR_SEND_BLOCKED) {
-            const uint64_t age = (gTxScratch.enq_ms && now >= gTxScratch.enq_ms) ? now - gTxScratch.enq_ms : 0ull;
-            if (age >= TX_ENTRY_STALE_MS) {
-                IOLockLock(gTxLock);
-                gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
-                __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
-                IOLockUnlock(gTxLock);
-                gTxStaleDrops++;
-                continue;
-            }
-            const unsigned qmiMsg = gTxScratch.len >= 5u
-                ? ((unsigned)gTxScratch.data[3] | ((unsigned)gTxScratch.data[4] << 8)) : 0u;
-            if (gTxBlockLogs < 64u && (gTxBlockPort != gTxScratch.port || gTxBlockLocal != gTxScratch.local || now - gTxBlockAtMs >= 2000ull)) {
-                gTxBlockPort = gTxScratch.port; gTxBlockLocal = gTxScratch.local; gTxBlockAtMs = now;
-                gTxBlockLogs++;
-                IOLog("COACHZ qrtr: tx blocked local 0x%x node %u port %u age %llums len %u qmi 0x%x (stale drops %u)\n",
-                      gTxScratch.local, gTxScratch.node, gTxScratch.port, (unsigned long long)age,
-                      gTxScratch.len, qmiMsg, gTxStaleDrops);
-            }
+        } else if (rc == QRTR_SEND_FLOW_BLOCKED && gTxScratch.type == QCOM_QRTR_DATA) {
+            qcom_sdx70_txq_dest_add(skipped, &skippedCount, QCOM_SDX70_TX_QUEUE_SLOTS,
+                                    gTxScratch.node, gTxScratch.port);
+        } else if (rc == QRTR_SEND_LINK_BUSY) {
+            /* GLINK transport busy (no TX intent / FIFO space): keep queued and retry on wake. */
+            break;
+        } else {
+            /* Permanent per-packet QRTR_SEND_ERR (e.g. invalid size or rejected pre-send):
+             * drop this entry so it can never head-of-line deadlock the 64-slot TX queue. */
             IOLockLock(gTxLock);
-            const uint32_t count = gTxCount;
-            if (count > 1u) {
-                const uint32_t tail = (gTxHead + count) % QCOM_SDX70_TX_QUEUE_SLOTS;
-                gTxQueue[tail] = gTxScratch;
-                gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
-            }
+            (void)qcom_sdx70_txq_remove_seq(&gTxState, pickPos, gTxScratch.seq);
+            __atomic_store_n(&gTxQueued, gTxState.count, __ATOMIC_RELEASE);
             IOLockUnlock(gTxLock);
-            if (count <= 1u) break;
-            continue;
         }
-        /* Link busy / not ready: keep the entry at the head and retry on the next loop. */
-        break;
     }
+    for (uint32_t i = 0u; i < skippedCount; i++)
+        qrtr_flow_note_blocked(&gQrtr, skipped[i].node, skipped[i].port);
+    IOLockLock(gTxLock);
+    gTxCount = qcom_sdx70_txq_runnable_count(&gTxState, &gQrtr);
+    IOLockUnlock(gTxLock);
 }
 
 /* Default-enable all verified baseband/IPA/telephony/cellular flags with boot-arg opt-out.
@@ -3323,11 +3268,12 @@ static void mpssWorkerMain(void *, wait_result_t)
     /* 5. Ensure GLINK items 478/479 exist, wait for modem RX FIFO 480, and open IPCRTR (17408 B x 10 intents) */
     gIpcrtrIntents = static_cast<uint8_t *>(
         IOMallocData(QCOM_SDX70_IPCRTR_INTENT_SIZE * QCOM_SDX70_IPCRTR_INTENT_COUNT));
-    gTxQueue = static_cast<TxEntry *>(IOMallocData(sizeof(TxEntry) * QCOM_SDX70_TX_QUEUE_SLOTS));
+    gTxQueue = static_cast<QcomSdx70TxEntry *>(IOMallocData(sizeof(QcomSdx70TxEntry) * QCOM_SDX70_TX_QUEUE_SLOTS));
     if (!gIpcrtrIntents || !gTxQueue) {
         (void)releaseModemProxyVotes(false, "oom");
         return;
     }
+    qcom_sdx70_txq_init(&gTxState, gTxQueue);
 
     (void)allocSmemItem(&smem, &mpssPart, kGlinkDescItem, 32u);
     (void)allocSmemItem(&smem, &mpssPart, kGlinkTxItem, kGlinkFifoBytes);
@@ -3396,17 +3342,16 @@ static void mpssWorkerMain(void *, wait_result_t)
             native_sdx70_boot_stats[15] = gBasebandConfigured ? 1 : 0;
         }
         flushTxQueue();
-        if (glinkUp) (void)qrtr_flush_resume_tx(&gQrtr);
         pollIpaInitRetry();
         maybePublishWanRules();
         notifyWanRules();
         reconcileControl();
         msPoll();
-        if (native_xigua_ims[0] && __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) < 24u) qcomIms::poll();
+        if (native_xigua_ims[0] && __atomic_load_n(&gTxQueued, __ATOMIC_ACQUIRE) < 32u) qcomIms::poll();
         const uint64_t wanProgressBefore =
             baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
         mwPoll();
-        if (gBasebandConfigured && __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) < 24u) coachz_baseband_poll();
+        if (gBasebandConfigured) coachz_baseband_poll();
         const uint64_t wanProgressAfter =
             baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
 
@@ -3439,8 +3384,7 @@ static void mpssWorkerMain(void *, wait_result_t)
         flushTxQueue();
 
         const bool mpssFatal = !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE));
-        const uint32_t txPending = __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) +
-                                   (qrtr_resume_pending(&gQrtr) ? 1u : 0u);
+        const bool hasRunnableTx = (gTxCount != 0u);
         const bool ipaBootPending =
             !mpssFatal &&
             native_ipa_complete[0] != 0 &&
@@ -3459,7 +3403,7 @@ static void mpssWorkerMain(void *, wait_result_t)
         const QcomSdx70WorkerState ws = {
             glinkUp ? uint8_t(1u) : uint8_t(0u),
             gProxyVotes.held,
-            txPending ? uint8_t(1u) : uint8_t(0u),
+            hasRunnableTx ? uint8_t(1u) : uint8_t(0u),
             ipaBootPending ? uint8_t(1u) : uint8_t(0u),
             simFastScan ? uint8_t(1u) : uint8_t(0u),
             wanOpen ? uint8_t(1u) : uint8_t(0u),

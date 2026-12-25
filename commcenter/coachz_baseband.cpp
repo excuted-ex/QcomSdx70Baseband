@@ -91,7 +91,19 @@ static void bb_pending_add(const bb_tx &entry){
   if(bb_tx_count>bb_tx_peak)bb_tx_peak=bb_tx_count;
   if(bb_tx_bytes>bb_tx_peak_bytes)bb_tx_peak_bytes=bb_tx_bytes;
 }
-static void (*bb_send)(uint32_t local_port, uint32_t node, uint32_t port, const void *message, uint32_t length);
+static void bb_txq_remove_at(uint32_t off)
+{
+  const uint32_t idx = (bb_tx_head + off) % XBB_TX_LIMIT;
+  bb_tx_bytes -= bb_txq[idx].len;
+  if (off == 0) {
+    bb_tx_head = (bb_tx_head + 1u) % XBB_TX_LIMIT;
+  } else {
+    for (uint32_t i = off; i + 1u < bb_tx_count; i++)
+      bb_txq[(bb_tx_head + i) % XBB_TX_LIMIT] = bb_txq[(bb_tx_head + i + 1u) % XBB_TX_LIMIT];
+  }
+  bb_tx_count--;
+}
+static int (*bb_send)(uint32_t local_port, uint32_t node, uint32_t port, const void *message, uint32_t length);
 static int (*bb_del_client)(uint32_t local_port);
 static int bb_published;
 static uint32_t bb_private_seen[64], bb_private_count, bb_ctl_logged;
@@ -128,7 +140,7 @@ static uint32_t bb_now_ms(void)
 
 extern "C" {
 int coachz_baseband_enabled(void);
-void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t));
+void coachz_baseband_configure(int (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t));
 void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uint32_t node, uint32_t port);
 void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
@@ -406,6 +418,7 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 extern "C" { volatile uint32_t native_xigua_voice_host[2][12]; }
 #include "MarbleVoiceBindings.inc"
 #include "MarblePdc.inc"
+#include "CommCenterAttachProfile.inc"
 #include "CommCenterUimRecovery.inc"
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 
@@ -420,6 +433,7 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
     if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1,bb_out,n);
     return;
   }
+  if (bb_attach_answer(r, sdu)) return;
   if (mdHost(r,sdu) || marbleNasHost(r, sdu)) return;
   if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, r.len);
   if (r.service == CBE_SVC_UIM && bb_esim.route_failed) {
@@ -496,6 +510,7 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
   const struct cbd_fix f = cbd_endpoint_fix(r.service, sdu, r.len, bb_fix, sizeof bb_fix);
   if (!f.len) {
     if (bb_queue_tx(r.local_port, r.node, r.port, sdu, r.len)) {
+      bb_attach_record_request(r, sdu);
       bb_sim_request(r, sdu);
       bb_uim_recovery_request(r, sdu);
       bb_voice_bind_sent(r, sdu, sdu);
@@ -1666,7 +1681,7 @@ static Service *bb_publish(IOService *provider, uint32_t channel = ~0u)
 }
 
 // The modem's QRTR is up (GLINK started): publish the services ABM looks for. `send` and `del_client` run on the Wi-Fi thread only.
-extern "C" void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t))
+extern "C" void coachz_baseband_configure(int (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t))
 {
   if (!coachz_baseband_enabled() || bb_published) return;
   bb_init();
@@ -1741,7 +1756,10 @@ extern "C" void coachz_baseband_del_server(uint32_t service, uint32_t node, uint
   marbleNasServiceGone(service, node, port);
   cbq_server_del(&bb_qmux, service, node, port);
   if (service==CBD_SVC_DPM || service==CBD_SVC_WDA) marble_data_retire();
-  if (service == CBD_SVC_WDS) bzero(bb_pdp_clients, sizeof bb_pdp_clients);
+  if (service == CBD_SVC_WDS) {
+    bb_attach_peer_removed(node, port);
+    bzero(bb_pdp_clients, sizeof bb_pdp_clients);
+  }
   IOLockUnlock(bb_lock);
 }
 
@@ -1798,7 +1816,10 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       marble_data_answer(r.service,static_cast<const uint8_t *>(body),size);
     }
   } else if (r.kind == CBQ_TO_HOST) {
-    if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
+    if (r.service == CBD_SVC_WDS) {
+      bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
+      bb_attach_observe(r, src_port, static_cast<const uint8_t *>(body), size);
+    }
     mdObserve(r,src_port,static_cast<const uint8_t *>(body),size);
     mpObserve(r,src_port,static_cast<const uint8_t *>(body),size);
     bb_uim_recovery_observe(r,src_node,src_port,static_cast<const uint8_t *>(body),size);
@@ -1837,12 +1858,11 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
   return 1;
 }
 
-// On the Wi-Fi thread: DEL_CLIENT for released clients before QMI requests for the modem.
+// On the Wi-Fi thread: control-plane state machines, guaranteed DEL_CLIENT, then non-HoL QMI TX.
 extern "C" void coachz_baseband_poll(void)
 {
   if (!bb_lock || !bb_send) return;
-  bb_tx batch[16];
-  uint32_t n = 0, release_slots[CBQ_MAX_CLIENTS], r = 0, rdone = 0;
+  uint32_t released[16], r = 0, port;
   IOLockLock(bb_lock);
   const unsigned reset_message=maPoll();
   if (bb_native_control.epoch) { marble_control_poll(); marbleNasPoll(); mcPoll(); mcReadPoll(); marble_data_poll(); marbleWdsPoll(); mtPoll(); }
@@ -1851,31 +1871,11 @@ extern "C" void coachz_baseband_poll(void)
   const unsigned boot_message=maBootEvent(bb_native_boot_event());
   IOService *reset_service=bb_baseband_service;
   bb_esim_step();
-  // Drain the old modem lifetimes before submitting replacement client DATA. Collect
-  // every pending release (not just 16) and hold back new modem requests until they
-  // are all queued: a CTL Sync frees ~70 clients, and interleaving replacement Voice
-  // requests before their DEL_CLIENTs exhausts the modem Voice service client table
-  // (0x44 Bind Subscription returns CLIENT_IDS_EXHAUSTED or times out -> ATCS reset).
-  if (bb_del_client) {
-    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i)
-      if (bb_qmux.client[i].release_pending) release_slots[r++] = i;
-  }
-  if (r) {
-    static uint32_t del_logs;
-    if (del_logs++ < 24u || !(r & 15u))
-      printf("COACHZ qrtr: del_client drain pending=%u\n", r);
-  }
-  if (r == 0) {
-    while (bb_tx_count && n < 16) {
-      const bb_tx queued = bb_txq[bb_tx_head];
-      const uint32_t slot = queued.local_port - CBQ_PORT_BASE;
-      if (slot < bb_qmux.modem_slots && bb_qmux.client[slot].used &&
-          bb_qmux.generation[slot]==queued.generation) batch[n++] = queued;
-      else IOFreeData(queued.data, queued.len);
-      bb_tx_bytes-=queued.len;
-      bb_tx_head=(bb_tx_head+1)%XBB_TX_LIMIT;
-      bb_tx_count--;
-    }
+  // Peek pending DEL_CLIENT ports without clearing release_pending until delivery succeeds.
+  unsigned next_rel = 0;
+  while (bb_del_client && r < 16 && (port = cbq_peek_release(&bb_qmux, next_rel))) {
+    released[r++] = port;
+    next_rel = (port - CBQ_PORT_BASE) + 1u;
   }
   IOLockUnlock(bb_lock);
   if ((reset_message || boot_message) && reset_service) {
@@ -1887,22 +1887,83 @@ extern "C" void coachz_baseband_poll(void)
     }
     if (reset_message) native_xigua_abp[msg==kAbpResetDetected?8:12]=unsigned(result);
   }
-  for (uint32_t i=0; i<r; ++i) {
-    if (bb_del_client(CBQ_PORT_BASE+release_slots[i]) != 0) break;
-    ++rdone;
-  }
-  if (rdone) {
-    IOLockLock(bb_lock);
-    for (uint32_t i=0; i<rdone; ++i) {
-      const uint32_t slot = release_slots[i];
-      if (slot < CBQ_MAX_CLIENTS && bb_qmux.client[slot].release_pending)
-        bb_qmux.client[slot].release_pending = 0;
+  if (r) {
+    uint32_t completed[16], c = 0;
+    for (uint32_t i = 0; i < r; i++) {
+      if (bb_del_client(released[i]) == 0) completed[c++] = released[i];
+      else break;
     }
-    IOLockUnlock(bb_lock);
-  }
-  for (uint32_t i=0; i<n; i++) {
-    bb_send(batch[i].local_port,batch[i].node,batch[i].port,batch[i].data,batch[i].len);
-    IOFreeData(batch[i].data,batch[i].len);
+    if (c) {
+      IOLockLock(bb_lock);
+      for (uint32_t i = 0; i < c; i++) cbq_complete_release(&bb_qmux, completed[i]);
+      IOLockUnlock(bb_lock);
+    }
+  } else {
+    // Drain up to 16 runnable frames per poll with per-destination FIFO non-HoL discipline.
+    struct { uint32_t node, port; } blocked[16];
+    uint32_t blocked_n = 0;
+    for (uint32_t step = 0; step < 16; step++) {
+      bb_tx cand = {};
+      uint32_t cand_off = 0;
+      bool found = false;
+      IOLockLock(bb_lock);
+      for (uint32_t off = 0; off < bb_tx_count; ) {
+        const uint32_t idx = (bb_tx_head + off) % XBB_TX_LIMIT;
+        const bb_tx queued = bb_txq[idx];
+        const uint32_t slot = queued.local_port - CBQ_PORT_BASE;
+        if (!(slot < bb_qmux.modem_slots && bb_qmux.client[slot].used &&
+              bb_qmux.generation[slot] == queued.generation)) {
+          bb_txq_remove_at(off);
+          IOFreeData(queued.data, queued.len);
+          continue;
+        }
+        bool dst_blocked = false;
+        for (uint32_t b = 0; b < blocked_n; b++) {
+          if (blocked[b].node == queued.node && blocked[b].port == queued.port) {
+            dst_blocked = true;
+            break;
+          }
+        }
+        if (dst_blocked) {
+          off++;
+          continue;
+        }
+        cand = queued;
+        cand_off = off;
+        found = true;
+        break;
+      }
+      IOLockUnlock(bb_lock);
+      if (!found) break;
+
+      const int rc = bb_send(cand.local_port, cand.node, cand.port, cand.data, cand.len);
+      if (rc == 0) {
+        IOLockLock(bb_lock);
+        if (cand_off < bb_tx_count) {
+          const uint32_t idx = (bb_tx_head + cand_off) % XBB_TX_LIMIT;
+          if (bb_txq[idx].data == cand.data) bb_txq_remove_at(cand_off);
+        }
+        IOLockUnlock(bb_lock);
+        IOFreeData(cand.data, cand.len);
+      } else if (rc == -EAGAIN) {
+        if (blocked_n < 16) {
+          blocked[blocked_n].node = cand.node;
+          blocked[blocked_n].port = cand.port;
+          blocked_n++;
+        } else {
+          break;
+        }
+      } else {
+        IOLockLock(bb_lock);
+        if (cand_off < bb_tx_count) {
+          const uint32_t idx = (bb_tx_head + cand_off) % XBB_TX_LIMIT;
+          if (bb_txq[idx].data == cand.data) bb_txq_remove_at(cand_off);
+        }
+        bb_tx_dropped++;
+        IOLockUnlock(bb_lock);
+        IOFreeData(cand.data, cand.len);
+      }
+    }
   }
   xigua_baseband_tx_poll();
   MarbleLink::poll(bb_pdp_ifaces[0].ifp);

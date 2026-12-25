@@ -166,11 +166,7 @@ static void mcRecoverSlot(uint64_t epoch,unsigned sub,unsigned route,uint64_t co
     if (!cold && !mcReinsert[sub] && !(inserted && (cookie>>32) && route==0x101u*(sub+1))) return;
     if (bb_iccid_known[sub]) {mcReinsert[sub]=false;return;}
     uint8_t value[CBD_ICCID_BYTES];
-    if (!cbd_iccid_from_ef(ef,sizeof value,value) || value[0]!=0x89) return;
-    for (unsigned i=0;i<sizeof value;++i) {
-        const unsigned lo=value[i]&15;
-        if ((value[i]>>4)>9 || (lo>9 && !(i+1==sizeof value && lo==15))) return;
-    }
+    if (!cbd_iccid_from_ef(ef,sizeof value,value)) return;
     memcpy(bb_iccid[sub],value,sizeof value);
     bb_iccid_known[sub]=1;
     bb_iccid_time[sub]=bb_now_ms();

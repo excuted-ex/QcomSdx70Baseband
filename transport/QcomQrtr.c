@@ -132,18 +132,6 @@ int qrtr_send_data(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
     return qrtr_send_from(q, src_port, dst_node, dst_port, QRTR_TYPE_DATA, body, length);
 }
 
-int qrtr_send_del_client(struct qrtr_state *q, uint32_t local_port)
-{
-    uint8_t body[QRTR_CTRL_LEN];
-    wr32(body + 0, QRTR_TYPE_DEL_CLIENT);
-    wr32(body + 4, q->local_node);
-    wr32(body + 8, local_port);
-    /* Linux's qrtr_port_remove sends DEL_CLIENT from the port being closed (from = ipc->us), so the
-       header's source port is the client port, not the control port. The broadcast destination is
-       the control port, as before. */
-    return qrtr_send_from(q, local_port, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_DEL_CLIENT, body, sizeof body);
-}
-
 /* Builds the control body a control packet carries.
  *
  * Upstream's name service does not read the header's type field: it reads the command word at the start of
@@ -162,6 +150,17 @@ static void build_ctrl_body(uint8_t *body, uint32_t cmd, uint32_t node, uint32_t
     wr32(body + 0, cmd);
     wr32(body + 4, node);
     wr32(body + 8, port);
+}
+
+int qrtr_send_del_client(struct qrtr_state *q, uint32_t local_port)
+{
+    uint8_t body[QRTR_CTRL_LEN];
+    /* Match Linux net/qrtr/af_qrtr.c (qrtr_port_remove + qrtr_node_enqueue):
+     * zero-padded 20-byte qrtr_ctrl_pkt, header src_port = local_port,
+     * dst_port = QRTR_PORT_CTRL, and dst_node = remote_node once known. */
+    build_ctrl_body(body, QRTR_TYPE_DEL_CLIENT, q->local_node, local_port);
+    const uint32_t dst_node = q->remote_node_known ? q->remote_node : QRTR_NODE_BCAST;
+    return qrtr_send_from(q, local_port, dst_node, QRTR_PORT_CTRL, QRTR_TYPE_DEL_CLIENT, body, sizeof body);
 }
 
 /* Announces one of our own services to the peer.
@@ -243,7 +242,7 @@ static void qrtr_send_why(struct qrtr_state *q, const char *why, uint32_t node, 
   if (count == 0u || (count > 2u && (count & (count - 1u)))) return;
   printf("COACHZ qrtr: %s node %u port %u pending %u (%u)\n", why, node, port, pending, count);
   if (why[0] == 't' && (++dumps <= 2u || !(dumps & (dumps - 1u)))) {
-    char slots[QRTR_MAX_FLOWS * 26u];
+    char slots[512];
     uint32_t at = 0;
     for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
       const struct qrtr_flow *fl = &q->flow[i];
@@ -292,11 +291,38 @@ static struct qrtr_flow *flow_find(struct qrtr_state *q, uint32_t node, uint32_t
     if (!free_slot) free_slot = settled_slot;
     if (!free_slot) return 0;
     free_slot->used = 1;
+    free_slot->blocked_logged = 0;
     free_slot->node = node;
     free_slot->port = port;
     free_slot->pending = 0;
-    free_slot->blocked_since_ms = 0;
     return free_slot;
+}
+
+/* Match Linux net/qrtr/af_qrtr.c: release per-destination TX flow state when the remote port or node goes away. */
+static void flow_remove(struct qrtr_state *q, uint32_t node, uint32_t port)
+{
+    if (!q) return;
+    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
+        struct qrtr_flow *f = &q->flow[i];
+        if (f->used && f->node == node && f->port == port) {
+            f->used = 0;
+            f->pending = 0;
+            f->blocked_logged = 0;
+        }
+    }
+}
+
+static void flow_remove_node(struct qrtr_state *q, uint32_t node)
+{
+    if (!q) return;
+    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
+        struct qrtr_flow *f = &q->flow[i];
+        if (f->used && f->node == node) {
+            f->used = 0;
+            f->pending = 0;
+            f->blocked_logged = 0;
+        }
+    }
 }
 
 /* The peer freed the credit for one destination. The RESUME_TX body names that destination, and the count for it
@@ -310,6 +336,25 @@ uint32_t qrtr_flow_pending(const struct qrtr_state *q, uint32_t node, uint32_t p
     return 0xffffffffu;
 }
 
+int qrtr_flow_blocked(const struct qrtr_state *q, uint32_t node, uint32_t port)
+{
+    if (!q) return 0;
+    const uint32_t pending = qrtr_flow_pending(q, node, port);
+    return pending != 0xffffffffu && pending >= QRTR_TX_FLOW_HIGH;
+}
+
+void qrtr_flow_note_blocked(struct qrtr_state *q, uint32_t node, uint32_t port)
+{
+    if (!q) return;
+    struct qrtr_flow *f = flow_find(q, node, port, 0);
+    if (!f || f->pending < QRTR_TX_FLOW_HIGH) return;
+    if (!f->blocked_logged) {
+        f->blocked_logged = 1;
+        q->flow_blocked++;
+        qrtr_send_why(q, "credit high", node, port, f->pending);
+    }
+}
+
 int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port)
 {
     struct qrtr_flow *f = flow_find(q, node, port, 0);
@@ -318,7 +363,7 @@ int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port)
 #endif
     if (f) {
         f->pending = 0;
-        f->blocked_since_ms = 0;
+        f->blocked_logged = 0;
     }
     q->resumes_received++;
 #ifdef KERNEL
@@ -326,40 +371,6 @@ int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port)
     qrtr_confirm_note("resume_rx", node, port, before, 0u, f ? 1u : 0u);
 #endif
     return 1;
-}
-
-/* A destination that reached the high watermark and never got a RESUME_TX is stuck: the peer's port
-   either stopped reading its socket or the confirm packet was lost. Linux blocks the sending socket until
-   the peer resumes; here every destination shares one worker queue, so one stuck port would stop all
-   cellular traffic. Give the peer another chance every stall_ms by clearing the credit. */
-void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms)
-{
-    if (!q || !stall_ms) return;
-    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
-        struct qrtr_flow *f = &q->flow[i];
-        if (!f->used) continue;
-        if (f->pending < QRTR_TX_FLOW_HIGH) {
-            f->blocked_since_ms = 0;
-            continue;
-        }
-        if (!f->blocked_since_ms) {
-            f->blocked_since_ms = now_ms ? now_ms : 1u;
-            continue;
-        }
-        if (now_ms >= f->blocked_since_ms && now_ms - f->blocked_since_ms >= stall_ms) {
-#ifdef KERNEL
-            const uint32_t was = f->pending;
-            const uint64_t waited = now_ms - f->blocked_since_ms;
-#endif
-            f->pending = 0;
-            f->blocked_since_ms = 0;
-            q->flow_stalls++;
-#ifdef KERNEL
-            printf("COACHZ qrtr: flow stall node %u port %u pending %u waited %llums -> reset (stalls %u)\n",
-                   f->node, f->port, was, (unsigned long long)waited, q->flow_stalls);
-#endif
-        }
-    }
 }
 
 /* Our credit is back: the peer asked for a RESUME_TX, so we tell it we may receive again.
@@ -371,8 +382,7 @@ void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms)
    destination the sender addressed its packet to.
 
    peer_node and peer_port are where the packet came from; our_node and our_port are where it was addressed. */
-static int qrtr_resume_send_now(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port,
-                                uint32_t our_node, uint32_t our_port)
+int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port)
 {
     uint8_t body[QRTR_CTRL_LEN];
     memset(body, 0, sizeof body);
@@ -382,71 +392,6 @@ static int qrtr_resume_send_now(struct qrtr_state *q, uint32_t peer_node, uint32
     const int result = qrtr_send_from(q, our_port, peer_node, peer_port, QRTR_TYPE_RESUME_TX, body, sizeof body);
     if (result == 0) q->resumes_sent++;
     return result;
-}
-
-int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port)
-{
-    const int result = qrtr_resume_send_now(q, peer_node, peer_port, our_node, our_port);
-    if (result == 0) return 0;
-    /* The peer only frees its TX flow when this packet reaches it. A busy GLINK (all remote intents
-       in flight, e.g. while DEL_CLIENTs drain) must not drop the only credit that unblocks the peer's
-       service, so keep one deferred RESUME_TX per destination and retry on the next worker turn. */
-    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
-        struct qrtr_pending_resume *p = &q->resume_pending[i];
-        if (p->used && p->peer_node == peer_node && p->peer_port == peer_port &&
-            p->our_node == our_node && p->our_port == our_port)
-            return result;
-    }
-    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
-        struct qrtr_pending_resume *p = &q->resume_pending[i];
-        if (p->used) continue;
-        p->used = 1;
-        p->peer_node = peer_node; p->peer_port = peer_port;
-        p->our_node = our_node; p->our_port = our_port;
-        q->resumes_deferred++;
-#ifdef KERNEL
-        if (q->resumes_deferred <= 8u || !(q->resumes_deferred & (q->resumes_deferred - 1u)))
-            printf("COACHZ qrtr: resume_tx deferred peer %u:%u local %u:%u (deferred %u)\n",
-                   peer_node, peer_port, our_node, our_port, q->resumes_deferred);
-#endif
-        return result;
-    }
-    q->resumes_dropped++;
-#ifdef KERNEL
-    if (q->resumes_dropped <= 4u || !(q->resumes_dropped & (q->resumes_dropped - 1u)))
-        printf("COACHZ qrtr: resume_tx table full peer %u:%u local %u:%u (dropped %u)\n",
-               peer_node, peer_port, our_node, our_port, q->resumes_dropped);
-#endif
-    return result;
-}
-
-int qrtr_flush_resume_tx(struct qrtr_state *q)
-{
-    if (!q) return 0;
-    int sent = 0;
-    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
-        struct qrtr_pending_resume *p = &q->resume_pending[i];
-        if (!p->used) continue;
-        const int result = qrtr_resume_send_now(q, p->peer_node, p->peer_port, p->our_node, p->our_port);
-        if (result != 0) break; /* link still busy: worker retries */
-        p->used = 0;
-        sent++;
-#ifdef KERNEL
-        if (q->resumes_sent <= 8u || !(q->resumes_sent & (q->resumes_sent - 1u)))
-            printf("COACHZ qrtr: resume_tx retry sent peer %u:%u local %u:%u\n",
-                   p->peer_node, p->peer_port, p->our_node, p->our_port);
-#endif
-    }
-    return sent;
-}
-
-uint32_t qrtr_resume_pending(const struct qrtr_state *q)
-{
-    uint32_t count = 0;
-    if (!q) return 0;
-    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++)
-        if (q->resume_pending[i].used) count++;
-    return count;
 }
 
 int qrtr_flush_hello_reply(struct qrtr_state *q)
@@ -474,6 +419,13 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
         q->hello_dropped++;
         return -1;
     }
+    /* Match Linux net/qrtr/af_qrtr.c (qrtr_node_enqueue): control packets targeting
+       QRTR_PORT_CTRL with QRTR_NODE_BCAST are addressed to the peer's concrete node id
+       once learned from HELLO or NEW_SERVER. */
+    if (type != QRTR_TYPE_DATA && dst_port == QRTR_PORT_CTRL && dst_node == QRTR_NODE_BCAST &&
+        q->remote_node_known) {
+        dst_node = q->remote_node;
+    }
     /* A control packet carries the command word the peer reads, in the body. A caller that hands over no body
        gets one built here, so a control packet cannot go out without the word the peer switches on. */
     uint8_t built[QRTR_CTRL_LEN];
@@ -487,7 +439,7 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
     const uint32_t padded = (length + 3u) & ~3u;
     if (QRTR_HDR_LEN + padded > sizeof q->scratch) {
         q->dropped++;
-        return -1;
+        return QRTR_SEND_ERR;
     }
     uint8_t *p = q->scratch;
     wr32(p + 0, QRTR_PROTO_VER_1);
@@ -505,20 +457,20 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
             /* No room for another destination's flow: the packet is refused rather than sent unaccounted for. */
             q->dropped++;
             qrtr_send_why(q, "table full", dst_node, dst_port, 0u);
-            return -1;
+            return QRTR_SEND_ERR;
         }
         if (flow->pending >= QRTR_TX_FLOW_HIGH) {
-            /* The peer is full. The packet waits for the RESUME_TX that frees the credit. */
-            q->dropped++;
-            qrtr_send_why(q, "credit high", dst_node, dst_port, flow->pending);
-            return QRTR_SEND_BLOCKED;
+            /* The peer is full. Wait for RESUME_TX without falsely counting a deferred retry as a drop. */
+            q->flow_blocked++;
+            if (!flow->blocked_logged) {
+                flow->blocked_logged = 1;
+                qrtr_send_why(q, "credit high", dst_node, dst_port, flow->pending);
+            }
+            return QRTR_SEND_FLOW_BLOCKED;
         }
         flow->pending++;
-        /* Set the flag on every packet from the low watermark up, not only on the exact crossing: if the
-           one flagged packet is dropped by the peer, the next packets ask for RESUME_TX again. */
-        confirm_rx = flow->pending >= QRTR_TX_FLOW_LOW;
-        if (confirm_rx && (flow->pending == QRTR_TX_FLOW_LOW || flow->pending == QRTR_TX_FLOW_HIGH))
-            qrtr_confirm_note("confirm_set", dst_node, dst_port, flow->pending, src_port, 0u);
+        confirm_rx = flow->pending == QRTR_TX_FLOW_LOW;
+        if (confirm_rx) qrtr_confirm_note("confirm_set", dst_node, dst_port, flow->pending, src_port, 0u);
     }
     wr32(p + 16, confirm_rx);
     wr32(p + 20, length);
@@ -541,15 +493,10 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
     }
     const int result = q->send(q->context, src_port, dst_node, dst_port, p, QRTR_HDR_LEN + padded);
     /* A held packet is retried in the adapter and reports itself there: only the send that returns 0 is a send. */
-    if (confirm_rx && result == 0 && flow &&
-        (flow->pending == QRTR_TX_FLOW_LOW || flow->pending == QRTR_TX_FLOW_HIGH))
-        qrtr_confirm_note("confirm_sent", dst_node, dst_port, flow->pending, src_port, 0u);
+    if (confirm_rx && result == 0) qrtr_confirm_note("confirm_sent", dst_node, dst_port, flow ? flow->pending : 0u, src_port, 0u);
     if (result) {
         /* The packet did not go out, so it does not count against the peer's credit: the peer never saw it. */
-        if (flow && flow->pending) {
-            flow->pending--;
-            if (flow->pending < QRTR_TX_FLOW_HIGH) flow->blocked_since_ms = 0;
-        }
+        if (flow && flow->pending) flow->pending--;
         return result;
     }
     q->tx++;
@@ -661,6 +608,7 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
         const uint32_t node = rd32(body + 12);
         const uint32_t port = rd32(body + 16);
         server_remove(q, service, instance);
+        flow_remove(q, node, port);
         if (q->del_server_fn) q->del_server_fn(q->context, service, instance, node, port);
         return;
     }
@@ -695,7 +643,16 @@ void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length)
         if (q->lookup_fn) q->lookup_fn(q->context, service, instance, src_node);
         return;
     }
-    /* BYE, DEL_CLIENT, PING and the lookups need no answer here. */
+    if (type == QRTR_TYPE_DEL_CLIENT) {
+        if (size >= QRTR_CTRL_LEN) flow_remove(q, rd32(body + 4), rd32(body + 8));
+        else q->malformed++;
+        return;
+    }
+    if (type == QRTR_TYPE_BYE) {
+        flow_remove_node(q, src_node);
+        return;
+    }
+    /* PING and DEL_LOOKUP need no answer here. */
     (void)dst_node;
 }
 

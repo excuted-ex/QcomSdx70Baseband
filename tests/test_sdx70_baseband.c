@@ -22,6 +22,7 @@
 #include "../transport/QcomSdx70Assign.h"
 #include "../transport/QcomSdx70LowMeta.h"
 #include "../transport/QcomSdx70Power.h"
+#include "../transport/QcomSdx70TxQueue.h"
 #include "../transport/QcomRpmh.h"
 #include "../transport/QcomSmem.h"
 #include "../transport/QcomGlink.h"
@@ -52,6 +53,12 @@
 #include "../commcenter/MarblePdc.h"
 #define QCOM_UIM_RECOVERY_HOST_PURE 1
 #include "../commcenter/CommCenterUimRecovery.inc"
+#include "../commcenter/coachz_bb_channels.h"
+#include "../commcenter/QcomModemServiceState.h"
+#include "../commcenter/XiguaNasControlLifetime.h"
+#include "../commcenter/XiguaNasPlmnName.h"
+#include "../commcenter/XiguaNasImsPref.h"
+#include "../commcenter/XiguaBasebandControlContext.h"
 #endif
 
 static int failures;
@@ -3110,6 +3117,1304 @@ static void test_tftp_rfs_protocol_compliance(void)
     if (!failures) printf("PASS TFTP RFC 2347/7440 + RFS (unlink, rsize/seek, wsize=1, dedup, 0-byte)\n");
 }
 
+#ifdef __cplusplus
+extern "C" {
+volatile int32_t native_xigua_nas[16] = { 1 };
+volatile int32_t native_xigua_nas2[16] = { 1 };
+volatile int32_t native_xigua_nas_routes[2][12] = {};
+volatile int32_t native_xigua_voice[40] = {};
+volatile int32_t native_xigua_voice2[40] = {};
+volatile uint32_t native_xigua_frames[12] = {};
+}
+
+/* Isolated harness exercising the real commcenter/MarbleNasBridge.inc
+ * (+ MarbleNasState.inc + MarbleNasOwner.inc) and commcenter/MarbleCarrier.inc
+ * (+ MarbleLineInfo.inc + MarbleSimState.inc) against live cold-boot flows. */
+namespace carrier_nas_test_harness {
+struct PushedFrame {
+    uint32_t channel;
+    uint32_t len;
+    uint8_t data[512];
+};
+struct TxPacket {
+    uint32_t local_port, node, port, len;
+    uint8_t data[256];
+};
+struct FakeEsim { uint8_t freeze, route_failed; };
+
+static struct cbq_bridge bb_qmux;
+static XiguaBasebandControlContext bb_native_control;
+static FakeEsim bb_esim;
+static uint8_t bb_act_known;
+static uint32_t bb_activations;
+static uint8_t bb_out[4096];
+static uint32_t gNowMs = 10000u;
+static int gFakeLockStorage = 1;
+static void *bb_lock = &gFakeLockStorage;
+static bool gCellularVoice[2] = {};
+static PushedFrame gPushed[64];
+static unsigned gPushedCount = 0u;
+static TxPacket gTx[32];
+static unsigned gTxCount = 0u;
+
+static inline uint32_t bb_now_ms() { return gNowMs; }
+static inline void IOLockLock(void *) {}
+static inline void IOLockUnlock(void *) {}
+static inline void *IOMallocData(size_t sz) { return calloc(1u, sz); }
+static inline bool mtCellularVoice(unsigned sub, uint32_t) { return sub < 2u && gCellularVoice[sub]; }
+static void mnQueued(unsigned channel, uint8_t *frame, unsigned n);
+
+static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
+{
+    if (gPushedCount < 64u) {
+        auto &f = gPushed[gPushedCount++];
+        f.channel = channel;
+        f.len = len <= sizeof(f.data) ? len : (uint32_t)sizeof(f.data);
+        if (f.len) memcpy(f.data, data, f.len);
+        if (channel == CBH_QMUX1 || channel == CBH_QMUX2)
+            mnQueued(channel == CBH_QMUX2, f.data, f.len);
+    }
+}
+
+static bool bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t len)
+{
+    if (gTxCount >= 32u || !data || len > sizeof(gTx[0].data)) return false;
+    auto &t = gTx[gTxCount++];
+    t.local_port = local_port;
+    t.node = node;
+    t.port = port;
+    t.len = len;
+    memcpy(t.data, data, len);
+    return true;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../commcenter/MarbleNasBridge.inc"
+#include "../commcenter/MarbleCarrier.inc"
+#pragma clang diagnostic pop
+
+static void reset_env()
+{
+    cbq_init(&bb_qmux);
+    bb_native_control = { 1ull, 0ull, 1u };
+    bb_esim = {};
+    bb_act_known = 0u;
+    bb_activations = 0u;
+    gNowMs = 10000u;
+    gCellularVoice[0] = gCellularVoice[1] = false;
+    gPushedCount = 0u;
+    gTxCount = 0u;
+    memset(gPushed, 0, sizeof(gPushed));
+    memset(gTx, 0, sizeof(gTx));
+    memset((void *)native_xigua_nas, 0, sizeof(native_xigua_nas));
+    memset((void *)native_xigua_nas2, 0, sizeof(native_xigua_nas2));
+    memset((void *)native_xigua_nas_routes, 0, sizeof(native_xigua_nas_routes));
+    memset((void *)native_xigua_carrier, 0, sizeof(native_xigua_carrier));
+    memset((void *)native_xigua_socket_cookie, 0, sizeof(native_xigua_socket_cookie));
+    memset((void *)native_xigua_confirmed_empty, 0, sizeof(native_xigua_confirmed_empty));
+    native_xigua_nas_starting = 0u;
+    native_xigua_nas[0] = 1;
+    native_xigua_nas2[0] = 1;
+    CHECK(mnAllocate());
+    memset(mnStorage, 0, sizeof(*mnStorage));
+    mnStorage->relay_serial = kNasRelayBase;
+    memset(mnGeneration, 0, sizeof(mnGeneration));
+    memset(mnBindUnavailable, 0, sizeof(mnBindUnavailable));
+    memset(mnInterest, 0, sizeof(mnInterest));
+    memset(bb_nas_client_sub, 0, sizeof(bb_nas_client_sub));
+    memset(mnPresentation, 0, sizeof(mnPresentation));
+    bb_carrier_reset();
+    cbq_server_new(&bb_qmux, kNasService, 1u, 0u, 200u);
+    cbq_server_new(&bb_qmux, CBD_SVC_UIM, 1u, 0u, 201u);
+}
+
+static void release_env()
+{
+    if (mnStorage) {
+        free(mnStorage);
+        mnStorage = nullptr;
+    }
+}
+
+static unsigned alloc_host_client(uint8_t channel, uint8_t service, uint8_t cid)
+{
+    for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        if (!bb_qmux.client[i].used) {
+            bb_qmux.client[i] = { 1u, channel, service, cid, (uint8_t)cbq_private_service(service), 0u };
+            bb_qmux.generation[i]++;
+            return i;
+        }
+    }
+    return CBQ_MAX_CLIENTS;
+}
+
+static void setup_active_owner(unsigned sub, uint32_t route, uint64_t cookie)
+{
+    __atomic_store_n(native_xigua_socket_cookie + sub, cookie, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_xigua_nas_routes[sub][0], (int32_t)route, __ATOMIC_RELEASE);
+    const int oslot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, kNasService);
+    CHECK(oslot >= 0);
+    if (oslot < 0) return;
+    auto &o = bb_nas_state.owners[sub];
+    o = {};
+    o.epoch = bb_native_control.epoch;
+    o.route = route;
+    o.owner_generation = bb_qmux.generation[oslot];
+    qm_nas_init(&o.client, CBQ_PORT_BASE + (unsigned)oslot, 0u, 200u, o.epoch, sub);
+    o.client.bound = true;
+    o.registered = true;
+    o.plmn_valid = true;
+    o.plmn_mcc = 460u;
+    o.plmn_mnc = 0u;
+    o.opname_queried = true;
+    o.due = gNowMs + kNasRefresh;
+}
+} /* namespace carrier_nas_test_harness */
+#endif
+
+/* ------------------------------------------------------------------ 12. Hex ICCID validation & NAS resume */
+static void test_iccid_validation_and_carrier_nas_resume(void)
+{
+    /* 1. Pure C11/C++17 ITU-T E.118 + hex ICCID validation */
+    const uint8_t ef_cmcc[CBD_ICCID_BYTES] = { 0x98, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 };
+    const uint8_t expect_cmcc[CBD_ICCID_BYTES] = { 0x89, 0x86, 0x00, 0xe0, 0x17, 0x26, 0xfa, 0x03, 0x05, 0x16 };
+    const uint8_t ef_dec20[CBD_ICCID_BYTES] = { 0x98, 0x68, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54 };
+    const uint8_t ef_dec19[CBD_ICCID_BYTES] = { 0x98, 0x10, 0x14, 0x30, 0x12, 0x11, 0x81, 0x15, 0x70, 0xf2 };
+    const uint8_t ef_dec18[CBD_ICCID_BYTES] = { 0x98, 0x44, 0x01, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0xff };
+    uint8_t out[CBD_ICCID_BYTES];
+
+    memset(out, 0xaa, sizeof(out));
+    CHECK(cbd_iccid_from_ef(ef_cmcc, sizeof(ef_cmcc), out) == 1);
+    CHECK(memcmp(out, expect_cmcc, sizeof(expect_cmcc)) == 0);
+    CHECK(cbd_iccid_valid(out) == 1);
+
+    CHECK(cbd_iccid_from_ef(ef_dec20, sizeof(ef_dec20), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x86u && out[2] == 0x01u && out[9] == 0x45u);
+    CHECK(cbd_iccid_from_ef(ef_dec19, sizeof(ef_dec19), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x01u && out[2] == 0x41u && out[9] == 0x2fu);
+    CHECK(cbd_iccid_from_ef(ef_dec18, sizeof(ef_dec18), out) == 1);
+    CHECK(out[0] == 0x89u && out[1] == 0x44u && out[2] == 0x10u && out[9] == 0xffu);
+
+    /* Reject invalid ICCIDs and keep caller buffer untouched */
+    const uint8_t bad_cases[][CBD_ICCID_BYTES] = {
+        { 0x89, 0x68, 0x00, 0x0e, 0x71, 0x62, 0xaf, 0x30, 0x50, 0x61 }, /* wrong MII (0x98 after swap) */
+        { 0x00, 0x68, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* MII 0x00 */
+        { 0x98, 0xa8, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal lo in byte 1 (0x8a) */
+        { 0x98, 0x6b, 0x00, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal hi in byte 1 (0xb6) */
+        { 0x98, 0x68, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal lo in byte 2 (0x0f) */
+        { 0x98, 0x68, 0x0e, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34 }, /* non-decimal hi in byte 2 (0xe0) */
+        { 0x98, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* all-0x00 tail */
+        { 0x98, 0x68, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, /* all-0xff tail */
+        { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* blank EF */
+        { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, /* erased EF */
+    };
+    const uint8_t sentinel[CBD_ICCID_BYTES] = { 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a };
+    for (unsigned i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        memcpy(out, sentinel, sizeof(out));
+        CHECK(cbd_iccid_from_ef(bad_cases[i], CBD_ICCID_BYTES, out) == 0);
+        CHECK(memcmp(out, sentinel, sizeof(out)) == 0);
+    }
+    CHECK(cbd_iccid_from_ef(ef_cmcc, 9u, out) == 0);
+    CHECK(cbd_iccid_from_ef(ef_cmcc, 11u, out) == 0);
+    CHECK(cbd_iccid_from_ef(NULL, CBD_ICCID_BYTES, out) == 0);
+    CHECK(cbd_iccid_from_ef(ef_cmcc, CBD_ICCID_BYTES, NULL) == 0);
+    CHECK(cbd_iccid_valid(NULL) == 0);
+
+#ifdef __cplusplus
+    /* 2. End-to-end real MarbleCarrier.inc + MarbleNasBridge.inc cold-boot recovery */
+    {
+        using namespace carrier_nas_test_harness;
+        reset_env();
+
+        /* Register BSP activation client on QMUX1 */
+        const unsigned bsp_slot = alloc_host_client(0u, CBD_SVC_BSP, 1u);
+        CHECK(bsp_slot < CBQ_MAX_CLIENTS);
+        const cbq_result bsp_r = { CBQ_PRIVATE, 7u, 0u, 0u, CBQ_PORT_BASE + bsp_slot, 0u, CBD_SVC_BSP, 1u };
+        mcRegister(CBH_QMUX1, bsp_r);
+        CHECK(native_xigua_carrier[3] == 0u);
+
+        /* Allocate 3 CommCenter NAS clients BEFORE route/owner/carrier are ready:
+         * - nas_ev_slot  (cid 10): binds sub=0, registers all 5 NAS event TLVs
+         * - nas_qry_slot (cid 11): binds sub=0, query-only (NEVER sends kNasRegisterEvents)
+         * - nas_sub1_slot(cid 12): binds sub=1 (empty slot 2), query-only */
+        const unsigned nas_ev_slot = alloc_host_client(0u, kNasService, 10u);
+        const unsigned nas_qry_slot = alloc_host_client(0u, kNasService, 11u);
+        const unsigned nas_sub1_slot = alloc_host_client(0u, kNasService, 12u);
+        CHECK(nas_sub1_slot < CBQ_MAX_CLIENTS);
+
+        const uint8_t bind0_sdu[11] = { 0, 1, 0, QmNasBind, 0, 4, 0, 1, 1, 0, 0 };
+        const uint8_t bind1_sdu[11] = { 0, 1, 0, QmNasBind, 0, 4, 0, 1, 1, 0, 1 };
+        const cbq_result r_ev_bind = { CBQ_TO_MODEM, sizeof(bind0_sdu), 0u, 200u, CBQ_PORT_BASE + nas_ev_slot, 0u, kNasService, 10u };
+        const cbq_result r_qry_bind = { CBQ_TO_MODEM, sizeof(bind0_sdu), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        const cbq_result r_sub1_bind = { CBQ_TO_MODEM, sizeof(bind1_sdu), 0u, 200u, CBQ_PORT_BASE + nas_sub1_slot, 0u, kNasService, 12u };
+        CHECK(marbleNasHost(r_ev_bind, bind0_sdu) == true);
+        CHECK(marbleNasHost(r_qry_bind, bind0_sdu) == true);
+        CHECK(marbleNasHost(r_sub1_bind, bind1_sdu) == true);
+        CHECK(mnBindUnavailable[nas_ev_slot] == true);
+        CHECK(mnBindUnavailable[nas_qry_slot] == true);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true);
+        CHECK(mnInterest[nas_ev_slot].epoch == 1ull && mnInterest[nas_ev_slot].sub == 0u && mnInterest[nas_ev_slot].events == 0u);
+        CHECK(mnInterest[nas_qry_slot].epoch == 1ull && mnInterest[nas_qry_slot].sub == 0u && mnInterest[nas_qry_slot].events == 0u);
+        CHECK(mnInterest[nas_sub1_slot].epoch == 1ull && mnInterest[nas_sub1_slot].sub == 1u && mnInterest[nas_sub1_slot].events == 0u);
+
+        /* Event subscriber sends kNasRegisterEvents (0x03) while unavailable */
+        const uint8_t reg_sdu[27] = {
+            0, 2, 0, kNasRegisterEvents, 0, 20, 0,
+            kNasRegisterSignal, 1, 0, 1,
+            kNasRegisterSystem, 1, 0, 1,
+            kNasRegisterServing, 1, 0, 1,
+            kNasRegisterOperatorName, 1, 0, 1,
+            XIGUA_NAS_REG_IMS_PREF_TLV, 1, 0, 1
+        };
+        const cbq_result r_ev_reg = { CBQ_TO_MODEM, sizeof(reg_sdu), 0u, 200u, CBQ_PORT_BASE + nas_ev_slot, 0u, kNasService, 10u };
+        CHECK(marbleNasHost(r_ev_reg, reg_sdu) == true);
+        CHECK(mnInterest[nas_ev_slot].events == 0x1fu);
+
+        /* Query-only client attempts QmNasSystemInfo (0x4d) while unavailable -> gets err 0x4a */
+        const uint8_t sysinfo_req[7] = { 0, 3, 0, QmNasSystemInfo, 0, 0, 0 };
+        const cbq_result r_qry_sys = { CBQ_TO_MODEM, sizeof(sysinfo_req), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        gPushedCount = 0u;
+        CHECK(marbleNasHost(r_qry_sys, sysinfo_req) == true);
+        CHECK(gPushedCount == 1u && gPushed[0].data[5] == 11u &&
+              cbd_error(gPushed[0].data + CBQ_HDR, gPushed[0].len - CBQ_HDR) == kNasInformationUnavailable);
+        CHECK(mnInterest[nas_qry_slot].events == 0u);
+
+        /* Bring up NAS owner[0] (5G NR registered, fresh 0x4e + 0x40 cached, no 0x51 signal yet) */
+        const uint64_t cookie0 = (1ull << 32) | 0x101u;
+        setup_active_owner(0u, 0x101u, cookie0);
+        auto &o0 = bb_nas_state.owners[0];
+        const uint8_t nr_sys_ind[13] = { 4, 1, 0, kNasSystemIndication, 0, 6, 0, 0x4c, 3, 0, 2, 0, 0 };
+        memcpy(o0.system_indication, nr_sys_ind, sizeof(nr_sys_ind));
+        o0.system_size = sizeof(nr_sys_ind);
+        o0.system_time = gNowMs;
+        o0.system_sequence = 1u;
+        const uint8_t op_ind[15] = { 4, 1, 0, kNasOperatorNameIndication, 0, 8, 0, 0x12, 5, 0, 0, 0, 0, 'C', 'M' };
+        memcpy(o0.operator_name_indication, op_ind, sizeof(op_ind));
+        o0.operator_name_size = sizeof(op_ind);
+        o0.operator_name_time = gNowMs;
+        o0.operator_name_sequence = 1u;
+        o0.signal_size = 0u; /* missing signal triggers signal_due refresh on resume */
+
+        /* Before ICCID recovery (native_xigua_carrier[3] == 0), NAS clients remain gated */
+        gPushedCount = 0u;
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_ev_slot] == true);
+        CHECK(mnBindUnavailable[nas_qry_slot] == true);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true);
+        CHECK(gPushedCount == 0u);
+
+        /* Invalid/erased ICCIDs in mcRecoverSlot() MUST be rejected */
+        for (unsigned i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+            mcRecoverSlot(1ull, 0u, 0x101u, cookie0, bad_cases[i], false);
+            CHECK(bb_iccid_known[0] == 0u && native_xigua_carrier[3] == 0u);
+        }
+
+        /* Real China Mobile hex ICCID unlocks bb_iccid_known[0], BSP 0xb00c, and native_xigua_carrier[3] */
+        gPushedCount = 0u;
+        mcRecoverSlot(1ull, 0u, 0x101u, cookie0, ef_cmcc, false);
+        CHECK(bb_iccid_known[0] == 1u);
+        CHECK(memcmp(bb_iccid[0], expect_cmcc, sizeof(expect_cmcc)) == 0);
+        CHECK(bb_slot_prov_ready[0] == 1u);
+        CHECK(native_xigua_carrier[3] == 1u);
+        CHECK(gPushedCount == 1u && gPushed[0].data[4] == CBD_SVC_BSP);
+        {
+            const uint8_t *bsp_sdu = gPushed[0].data + CBQ_HDR;
+            const uint32_t bsp_len = gPushed[0].len - CBQ_HDR;
+            uint32_t flen = 0u;
+            const uint8_t *t4f = cbd_find(bsp_sdu, bsp_len, 0x4fu, &flen);
+            const uint8_t *t50 = cbd_find(bsp_sdu, bsp_len, 0x50u, &flen);
+            const uint8_t *t42 = cbd_find(bsp_sdu, bsp_len, 0x42u, &flen);
+            CHECK(t4f && *t4f == CBD_PROVISIONED);
+            CHECK(t50 && *t50 == CBD_CARD_PROVISIONED);
+            CHECK(t42 && flen == CBD_ICCID_BYTES && memcmp(t42, expect_cmcc, CBD_ICCID_BYTES) == 0);
+        }
+
+        /* Now marbleNasPoll() -> mnResumeEvents() unblocks BOTH event & query-only sub=0 clients */
+        gPushedCount = 0u;
+        gTxCount = 0u;
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_ev_slot] == false);
+        CHECK(mnBindUnavailable[nas_qry_slot] == false);
+        CHECK(mnBindUnavailable[nas_sub1_slot] == true); /* slot 2 still empty: no cross-SIM leak */
+
+        /* Verify full host binding + event flags on event-subscribing client */
+        const auto &h_ev = bb_nas_state.hosts[nas_ev_slot];
+        CHECK(h_ev.sub == 0u && h_ev.explicit_bind == true &&
+              h_ev.requests_logical_primary == true && h_ev.bound_secondary == false &&
+              bb_nas_client_sub[nas_ev_slot] == 0u);
+        CHECK(h_ev.subscribed == true && h_ev.signal_client == true && h_ev.signal_proxied == true &&
+              h_ev.serving_subscribed == true && h_ev.operator_name_subscribed == true &&
+              h_ev.ims_pref_subscribed == true);
+        CHECK(o0.signal_due == true && o0.due == gNowMs);
+
+        /* Verify immediate 0x4e + 0x40 delivery ONLY to event subscriber (cid 10), NOT cid 11 */
+        bool saw_4e = false, saw_40 = false, saw_qry_unsolicited = false;
+        for (unsigned i = 0; i < gPushedCount; ++i) {
+            const uint8_t cid = gPushed[i].data[5];
+            const uint16_t msg = cbd_rd16(gPushed[i].data + CBQ_HDR + 3u);
+            if (cid == 10u && msg == kNasSystemIndication) saw_4e = true;
+            if (cid == 10u && msg == kNasOperatorNameIndication) saw_40 = true;
+            if (cid == 11u) saw_qry_unsolicited = true;
+        }
+        CHECK(saw_4e && saw_40 && !saw_qry_unsolicited);
+
+        /* Verify query-only client (q.events == 0) has full binding restored and relays queries + 0x00a1 */
+        const auto &h_qry = bb_nas_state.hosts[nas_qry_slot];
+        CHECK(h_qry.sub == 0u && h_qry.explicit_bind == true &&
+              h_qry.requests_logical_primary == true && h_qry.bound_secondary == false &&
+              bb_nas_client_sub[nas_qry_slot] == 0u);
+        CHECK(!h_qry.subscribed && !h_qry.signal_client && !h_qry.signal_proxied);
+        gPushedCount = 0u;
+        gTxCount = 0u;
+        CHECK(marbleNasHost(r_qry_sys, sysinfo_req) == true);
+        CHECK(gTxCount == 1u && cbd_rd16(gTx[0].data + 3u) == QmNasSystemInfo && gPushedCount == 0u);
+
+        /* XIGUA_NAS_IMS_CALL_STATE (0x00a1) requires host.explicit_bind == true */
+        const uint8_t call_state_req[25] = {
+            0, 4, 0, (uint8_t)XIGUA_NAS_IMS_CALL_STATE, (uint8_t)(XIGUA_NAS_IMS_CALL_STATE >> 8), 18, 0,
+            0x01, 4, 0, 1, 0, 0, 0,                   /* status=1 (start) */
+            0x10, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0        /* call_type=1 (voice) */
+        };
+        const cbq_result r_qry_call = { CBQ_TO_MODEM, sizeof(call_state_req), 0u, 200u, CBQ_PORT_BASE + nas_qry_slot, 0u, kNasService, 11u };
+        gTxCount = 0u;
+        gPushedCount = 0u;
+        CHECK(marbleNasHost(r_qry_call, call_state_req) == true);
+        CHECK(gTxCount == 1u && cbd_rd16(gTx[0].data + 3u) == XIGUA_NAS_IMS_CALL_STATE && gPushedCount == 0u);
+
+        /* Dual-SIM secondary (sub=1): verify query-only + system-subscriber resume & stale 0x4e refresh */
+        const unsigned nas_sub1_ev_slot = alloc_host_client(0u, kNasService, 13u);
+        CHECK(nas_sub1_ev_slot < CBQ_MAX_CLIENTS);
+        const cbq_result r_sub1_ev_bind = { CBQ_TO_MODEM, sizeof(bind1_sdu), 0u, 200u, CBQ_PORT_BASE + nas_sub1_ev_slot, 0u, kNasService, 13u };
+        const uint8_t reg_sys_only[11] = { 0, 2, 0, kNasRegisterEvents, 0, 4, 0, kNasRegisterSystem, 1, 0, 1 };
+        const cbq_result r_sub1_ev_reg = { CBQ_TO_MODEM, sizeof(reg_sys_only), 0u, 200u, CBQ_PORT_BASE + nas_sub1_ev_slot, 0u, kNasService, 13u };
+        CHECK(marbleNasHost(r_sub1_ev_bind, bind1_sdu) == true);
+        CHECK(marbleNasHost(r_sub1_ev_reg, reg_sys_only) == true);
+        CHECK(mnBindUnavailable[nas_sub1_ev_slot] == true && mnInterest[nas_sub1_ev_slot].events == 2u);
+
+        const uint64_t cookie1 = (1ull << 32) | 0x202u;
+        setup_active_owner(1u, 0x202u, cookie1);
+        bb_nas_state.owners[1].system_size = 0u; /* absent cached 0x4e -> must schedule immediate 0x4d */
+        mcRecoverSlot(1ull, 1u, 0x202u, cookie1, ef_dec19, false);
+        CHECK((native_xigua_carrier[3] & 2u) != 0u);
+        marbleNasPoll();
+        CHECK(mnBindUnavailable[nas_sub1_slot] == false);
+        CHECK(mnBindUnavailable[nas_sub1_ev_slot] == false);
+        const auto &h_s1 = bb_nas_state.hosts[nas_sub1_slot];
+        CHECK(h_s1.sub == 1u && h_s1.explicit_bind == true &&
+              h_s1.requests_logical_primary == false && h_s1.bound_secondary == true &&
+              bb_nas_client_sub[nas_sub1_slot] == 1u);
+        CHECK(bb_nas_state.hosts[nas_sub1_ev_slot].subscribed == true);
+        CHECK(bb_nas_state.owners[1].due == gNowMs);
+
+        /* Verify bb_sim_request()/bb_sim_answer() path accepts hex EF_ICCID + EF_IMSI & rejects blank */
+        const unsigned uim_slot = alloc_host_client(0u, CBD_SVC_UIM, 20u);
+        CHECK(uim_slot < CBQ_MAX_CLIENTS);
+        const uint8_t uim_iccid_req[18] = {
+            0, 7, 0, CBD_UIM_READ_TRANSPARENT, 0, 11, 0,
+            0x01, 2, 0, 0, 0,                 /* Primary GW session */
+            0x02, 3, 0, 0xe2, 0x2f, 0         /* EF_ICCID 0x2fe2 */
+        };
+        const uint8_t uim_imsi_req[18] = {
+            0, 8, 0, CBD_UIM_READ_TRANSPARENT, 0, 11, 0,
+            0x01, 2, 0, 0, 0,                 /* Primary GW session */
+            0x02, 3, 0, 0x07, 0x6f, 0         /* EF_IMSI 0x6f07 */
+        };
+        const cbq_result r_uim_iccid = { CBQ_TO_MODEM, sizeof(uim_iccid_req), 0u, 201u, CBQ_PORT_BASE + uim_slot, 0u, CBD_SVC_UIM, 20u };
+        const cbq_result r_uim_imsi = { CBQ_TO_MODEM, sizeof(uim_imsi_req), 0u, 201u, CBQ_PORT_BASE + uim_slot, 0u, CBD_SVC_UIM, 20u };
+        mcForget(0u);
+        bb_sim_request(r_uim_iccid, uim_iccid_req);
+        uint8_t uim_iccid_rsp[29] = { 2, 7, 0, CBD_UIM_READ_TRANSPARENT, 0, 22, 0, 2, 4, 0, 0, 0, 0, 0, 0x11, 12, 0, 10, 0 };
+        /* First feed blank/all-0xff tail -> must be rejected */
+        memcpy(uim_iccid_rsp + 19, bad_cases[7], CBD_ICCID_BYTES);
+        bb_sim_answer(r_uim_iccid, uim_iccid_rsp, sizeof(uim_iccid_rsp));
+        CHECK(bb_iccid_known[0] == 0u);
+        /* Next feed real China Mobile hex EF_ICCID + EF_IMSI -> emits 0xb00c with 0x42 + 0x43 */
+        bb_sim_request(r_uim_iccid, uim_iccid_req);
+        memcpy(uim_iccid_rsp + 19, ef_cmcc, CBD_ICCID_BYTES);
+        bb_sim_answer(r_uim_iccid, uim_iccid_rsp, sizeof(uim_iccid_rsp));
+        CHECK(bb_iccid_known[0] == 1u && bb_slot_prov_ready[0] == 1u &&
+              memcmp(bb_iccid[0], expect_cmcc, CBD_ICCID_BYTES) == 0);
+        const uint8_t ef_imsi[9] = { 8, 0x49, 0x06, 0x00, 0x21, 0x43, 0x65, 0x87, 0x99 };
+        uint8_t uim_imsi_rsp[28] = { 2, 8, 0, CBD_UIM_READ_TRANSPARENT, 0, 21, 0, 2, 4, 0, 0, 0, 0, 0, 0x11, 11, 0, 9, 0 };
+        memcpy(uim_imsi_rsp + 19, ef_imsi, sizeof(ef_imsi));
+        gPushedCount = 0u;
+        bb_sim_request(r_uim_imsi, uim_imsi_req);
+        bb_sim_answer(r_uim_imsi, uim_imsi_rsp, sizeof(uim_imsi_rsp));
+        CHECK(bb_imsi_known[0] == 1u && gPushedCount == 1u && gPushed[0].data[4] == CBD_SVC_BSP);
+        {
+            const uint8_t *bsp_sdu = gPushed[0].data + CBQ_HDR;
+            const uint32_t bsp_len = gPushed[0].len - CBQ_HDR;
+            uint32_t flen = 0u;
+            const uint8_t *t42 = cbd_find(bsp_sdu, bsp_len, 0x42u, &flen);
+            CHECK(t42 && flen == CBD_ICCID_BYTES && memcmp(t42, expect_cmcc, CBD_ICCID_BYTES) == 0);
+            const uint8_t *t43 = cbd_find(bsp_sdu, bsp_len, 0x43u, &flen);
+            CHECK(t43 && flen == CBD_IMSI_BYTES && t43[0] == 0x46u && t43[1] == 0x00u && t43[2] == 0x01u);
+        }
+
+        release_env();
+    }
+#endif
+
+    if (!failures) printf("PASS Hex ICCID Validation (ITU-T E.118 + CMCC), mcRecoverSlot & mnResumeEvents (Events + Query-Only + 0x00a1 + Dual-SIM)\n");
+}
+
+/* ------------------------------------------------------------------ 19. PR #23: DEL_CLIENT Wire Format, Guaranteed Delivery & Non-HoL Flow-Aware TX Queue */
+struct Pr23CapturedPkt {
+    uint32_t src_port_arg;
+    uint32_t dst_node_arg;
+    uint32_t dst_port_arg;
+    uint32_t len;
+    uint8_t  raw[128];
+};
+struct Pr23LinkCtx {
+    struct Pr23CapturedPkt pkts[128];
+    uint32_t count;
+    int busy;
+};
+
+static uint32_t pr23_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void pr23_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static int pr23_fake_link_send(void *ctx, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+                               const void *data, uint32_t len)
+{
+    struct Pr23LinkCtx *lc = (struct Pr23LinkCtx *)ctx;
+    if (lc->busy) return QRTR_SEND_LINK_BUSY;
+    if (lc->count < 128u) {
+        struct Pr23CapturedPkt *cap = &lc->pkts[lc->count++];
+        cap->src_port_arg = src_port;
+        cap->dst_node_arg = dst_node;
+        cap->dst_port_arg = dst_port;
+        cap->len = len;
+        uint32_t copy_len = len < sizeof(cap->raw) ? len : (uint32_t)sizeof(cap->raw);
+        memcpy(cap->raw, data, copy_len);
+    }
+    return 0;
+}
+
+static void pr23_flush_txq(QcomSdx70TxQueue *txq, struct qrtr_state *qrtr, QcomSdx70TxEntry *scratch)
+{
+    QcomSdx70TxDest skipped[QCOM_SDX70_TX_QUEUE_SLOTS];
+    uint32_t skipped_count = 0u;
+    for (uint32_t iter = 0u; iter < QCOM_SDX70_TX_QUEUE_SLOTS * 2u; iter++) {
+        uint32_t pick_pos = 0u;
+        if (!qcom_sdx70_txq_pick_runnable(txq, qrtr, skipped, &skipped_count,
+                                          QCOM_SDX70_TX_QUEUE_SLOTS, &pick_pos, scratch))
+            break;
+        const int rc = (scratch->type == QRTR_TYPE_DATA)
+            ? qrtr_send_data(qrtr, scratch->local, scratch->node, scratch->port, scratch->data, scratch->len)
+            : qrtr_send_from(qrtr, scratch->local, scratch->node, scratch->port, scratch->type, scratch->data, scratch->len);
+        if (rc == 0) {
+            CHECK(qcom_sdx70_txq_remove_seq(txq, pick_pos, scratch->seq) == 1);
+        } else if (rc == QRTR_SEND_FLOW_BLOCKED && scratch->type == QRTR_TYPE_DATA) {
+            qcom_sdx70_txq_dest_add(skipped, &skipped_count, QCOM_SDX70_TX_QUEUE_SLOTS,
+                                    scratch->node, scratch->port);
+        } else {
+            break;
+        }
+    }
+    for (uint32_t i = 0u; i < skipped_count; i++)
+        qrtr_flow_note_blocked(qrtr, skipped[i].node, skipped[i].port);
+}
+
+static void test_qrtr_del_client_and_non_hol_txq(void)
+{
+    /* ---- Fix 1A: QRTR_TYPE_DEL_CLIENT wire format & qrtr_node_enqueue broadcast rewrite ---- */
+    struct Pr23LinkCtx lc;
+    memset(&lc, 0, sizeof(lc));
+    struct qrtr_state *q = (struct qrtr_state *)calloc(1u, sizeof(*q));
+    CHECK(q != NULL);
+    qrtr_init(q, QRTR_LOCAL_NODE, pr23_fake_link_send, NULL, &lc);
+
+    /* Send initial HELLO (remote_node_known == 0 -> stays QRTR_NODE_BCAST) */
+    uint8_t hello_body[QRTR_CTRL_LEN];
+    memset(hello_body, 0, sizeof(hello_body));
+    pr23_wr32(hello_body + 0, QRTR_TYPE_HELLO);
+    pr23_wr32(hello_body + 4, QRTR_LOCAL_NODE);
+    pr23_wr32(hello_body + 8, QRTR_PORT_CTRL);
+    CHECK(qrtr_send(q, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_HELLO, hello_body, sizeof(hello_body)) == 0);
+    CHECK(lc.count == 1u && pr23_rd32(lc.pkts[0].raw + 24) == QRTR_NODE_BCAST);
+
+    /* DEL_CLIENT before peer HELLO: src_port == local_port, dst_node == BCAST, zeroed body[12..19] */
+    CHECK(qrtr_send_del_client(q, 0x4012u) == 0);
+    CHECK(lc.count == 2u);
+    CHECK(lc.pkts[1].src_port_arg == 0x4012u);
+    CHECK(lc.pkts[1].dst_node_arg == QRTR_NODE_BCAST);
+    CHECK(lc.pkts[1].dst_port_arg == QRTR_PORT_CTRL);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 4) == QRTR_TYPE_DEL_CLIENT);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 8) == QRTR_LOCAL_NODE);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 12) == 0x4012u);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 20) == QRTR_CTRL_LEN);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 24) == QRTR_NODE_BCAST);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 28) == QRTR_PORT_CTRL);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 32) == QRTR_TYPE_DEL_CLIENT);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 36) == QRTR_LOCAL_NODE);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 40) == 0x4012u);
+    CHECK(pr23_rd32(lc.pkts[1].raw + 44) == 0u && pr23_rd32(lc.pkts[1].raw + 48) == 0u);
+
+    /* Receive peer HELLO from MPSS node 0 -> remote_node_known = 1, remote_node = 0 */
+    uint8_t mpss_hello[QRTR_HDR_LEN + QRTR_CTRL_LEN];
+    memset(mpss_hello, 0, sizeof(mpss_hello));
+    pr23_wr32(mpss_hello + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(mpss_hello + 4, QRTR_TYPE_HELLO);
+    pr23_wr32(mpss_hello + 8, 0u);
+    pr23_wr32(mpss_hello + 12, QRTR_PORT_CTRL);
+    pr23_wr32(mpss_hello + 20, QRTR_CTRL_LEN);
+    pr23_wr32(mpss_hello + 24, QRTR_NODE_BCAST);
+    pr23_wr32(mpss_hello + 28, QRTR_PORT_CTRL);
+    pr23_wr32(mpss_hello + 32, QRTR_TYPE_HELLO);
+    qrtr_receive(q, mpss_hello, sizeof(mpss_hello));
+    CHECK(q->remote_node_known == 1u && q->remote_node == 0u);
+
+    /* DEL_CLIENT after peer HELLO: src_port == 0x4015, dst_node == 0 (MPSS), dst_port == QRTR_PORT_CTRL */
+    lc.count = 0u;
+    CHECK(qrtr_send_del_client(q, 0x4015u) == 0);
+    CHECK(lc.count == 1u);
+    CHECK(lc.pkts[0].src_port_arg == 0x4015u);
+    CHECK(lc.pkts[0].dst_node_arg == 0u);
+    CHECK(lc.pkts[0].dst_port_arg == QRTR_PORT_CTRL);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 4) == QRTR_TYPE_DEL_CLIENT);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 12) == 0x4015u);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 24) == 0u);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 28) == QRTR_PORT_CTRL);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 32) == QRTR_TYPE_DEL_CLIENT);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 36) == QRTR_LOCAL_NODE);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 40) == 0x4015u);
+    CHECK(pr23_rd32(lc.pkts[0].raw + 44) == 0u && pr23_rd32(lc.pkts[0].raw + 48) == 0u);
+
+    /* qrtr_send_from() rewrites QRTR_NODE_BCAST -> remote_node (0) for any control packet targeting QRTR_PORT_CTRL,
+     * while preserving explicit non-broadcast dst_node (e.g. peer_node = 5). */
+    lc.count = 0u;
+    uint8_t ctrl_body[QRTR_CTRL_LEN];
+    memset(ctrl_body, 0, sizeof(ctrl_body));
+    pr23_wr32(ctrl_body + 0, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(ctrl_body + 4, QRTR_LOCAL_NODE);
+    pr23_wr32(ctrl_body + 8, 0x4020u);
+    CHECK(qrtr_send_from(q, 0x4020u, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_DEL_CLIENT, ctrl_body, sizeof(ctrl_body)) == 0);
+    CHECK(lc.count == 1u && lc.pkts[0].dst_node_arg == 0u && pr23_rd32(lc.pkts[0].raw + 24) == 0u);
+    CHECK(qrtr_send_lookup_to(q, 5u, 0u, 0u, 0u) == 0);
+    CHECK(lc.count == 2u && lc.pkts[1].dst_node_arg == 5u && pr23_rd32(lc.pkts[1].raw + 24) == 5u);
+
+    /* ---- Fix 1B: Guaranteed DEL_CLIENT delivery via cbq_peek_release / cbq_complete_release ---- */
+    struct cbq_bridge b;
+    cbq_init(&b);
+    CHECK(cbq_server_new(&b, 2u, 1u, 0u, 42u) == 1);
+    const int s0 = cbq_client_alloc(&b, 0u, 2u);
+    const int s1 = cbq_client_alloc(&b, 0u, 2u);
+    const int s2 = cbq_client_alloc(&b, 0u, 2u);
+    CHECK(s0 == 0 && s1 == 1 && s2 == 2);
+    cbq_client_free(&b, (unsigned)s0);
+    cbq_client_free(&b, (unsigned)s1);
+    cbq_client_free(&b, (unsigned)s2);
+    /* Released slots must stay reserved while release_pending == 1 */
+    const int s3 = cbq_client_alloc(&b, 0u, 2u);
+    CHECK(s3 == 3);
+    /* Peek returns ports in order WITHOUT clearing release_pending */
+    const uint32_t p0 = cbq_peek_release(&b, 0u);
+    const uint32_t p1 = cbq_peek_release(&b, (p0 - CBQ_PORT_BASE) + 1u);
+    const uint32_t p2 = cbq_peek_release(&b, (p1 - CBQ_PORT_BASE) + 1u);
+    const uint32_t p3 = cbq_peek_release(&b, (p2 - CBQ_PORT_BASE) + 1u);
+    CHECK(p0 == CBQ_PORT_BASE + 0u && p1 == CBQ_PORT_BASE + 1u && p2 == CBQ_PORT_BASE + 2u && p3 == 0u);
+    /* Simulate EAGAIN on p0: nothing completed -> all 3 remain pending */
+    CHECK(b.client[0].release_pending == 1u && b.client[1].release_pending == 1u && b.client[2].release_pending == 1u);
+    /* Simulate success on p0, EAGAIN on p1 -> only p0 cleared, p1 & p2 stay pending */
+    cbq_complete_release(&b, p0);
+    CHECK(b.client[0].release_pending == 0u && b.client[1].release_pending == 1u && b.client[2].release_pending == 1u);
+    CHECK(cbq_peek_release(&b, 0u) == CBQ_PORT_BASE + 1u);
+    /* Now slot 0 is reusable while slots 1 & 2 stay protected */
+    CHECK(cbq_client_alloc(&b, 0u, 2u) == 0);
+    cbq_complete_release(&b, p1);
+    cbq_complete_release(&b, p2);
+    CHECK(cbq_peek_release(&b, 0u) == 0u);
+
+    /* ---- Fix 2: Non-HoL flow-aware TX queue, per-dest cap, idle-safe worker wait, RESUME_TX ---- */
+    QcomSdx70TxEntry *pool = (QcomSdx70TxEntry *)calloc(QCOM_SDX70_TX_QUEUE_SLOTS, sizeof(*pool));
+    QcomSdx70TxEntry *scratch = (QcomSdx70TxEntry *)calloc(1u, sizeof(*scratch));
+    CHECK(pool != NULL && scratch != NULL);
+    QcomSdx70TxQueue txq;
+    qcom_sdx70_txq_init(&txq, pool);
+
+    /* Saturate destination (node 0, port 65) to QRTR_TX_FLOW_HIGH (10) */
+    lc.count = 0u;
+    q->dropped = 0u;
+    q->flow_blocked = 0u;
+    uint8_t dummy_qmi[8] = { 0, 1, 0, 0x20, 0, 1, 0, 0 };
+    for (uint32_t i = 0u; i < QRTR_TX_FLOW_HIGH; i++) {
+        dummy_qmi[1] = (uint8_t)(i + 1u);
+        CHECK(qrtr_send_data(q, 0x4010u, 0u, 65u, dummy_qmi, sizeof(dummy_qmi)) == 0);
+    }
+    CHECK(qrtr_flow_pending(q, 0u, 65u) == QRTR_TX_FLOW_HIGH);
+    CHECK(qrtr_flow_blocked(q, 0u, 65u) == 1);
+    /* Packet 5 (index 4) must have set confirm_rx == 1 */
+    CHECK(lc.count == QRTR_TX_FLOW_HIGH && pr23_rd32(lc.pkts[QRTR_TX_FLOW_LOW - 1u].raw + 16) == 1u);
+    /* Direct send while credit-high must return QRTR_SEND_FLOW_BLOCKED and NOT increment q->dropped */
+    CHECK(qrtr_send_data(q, 0x4010u, 0u, 65u, dummy_qmi, sizeof(dummy_qmi)) == QRTR_SEND_FLOW_BLOCKED);
+    CHECK(q->dropped == 0u && q->flow_blocked == 1u);
+
+    /* Queue 8 DATA packets to blocked (0, 65); 9th must fail with QCOM_SDX70_TXQ_DEST_FULL (cap = 8) */
+    for (uint32_t i = 0u; i < QCOM_SDX70_TX_PER_DEST_MAX; i++) {
+        dummy_qmi[7] = (uint8_t)(0xa0u + i);
+        CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4010u, 0u, 65u, dummy_qmi, sizeof(dummy_qmi)) == QCOM_SDX70_TXQ_OK);
+    }
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4010u, 0u, 65u, dummy_qmi, sizeof(dummy_qmi)) == QCOM_SDX70_TXQ_DEST_FULL);
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4010u, 0u, 42u, dummy_qmi, QCOM_SDX70_TX_PAYLOAD_MAX + 1u) == QCOM_SDX70_TXQ_EMSGSIZE);
+
+    /* Queue DMS (0, 42), UIM (0, 43), and DEL_CLIENT BEHIND the 8 blocked (0, 65) packets */
+    uint8_t dms_pkt[8] = { 0, 0x11, 0, 0x2d, 0, 1, 0, 0x55 };
+    uint8_t uim_pkt[8] = { 0, 0x22, 0, 0x2f, 0, 1, 0, 0x66 };
+    uint8_t del_pkt[QRTR_CTRL_LEN];
+    memset(del_pkt, 0, sizeof(del_pkt));
+    pr23_wr32(del_pkt + 0, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(del_pkt + 4, QRTR_LOCAL_NODE);
+    pr23_wr32(del_pkt + 8, 0x4099u);
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4011u, 0u, 42u, dms_pkt, sizeof(dms_pkt)) == QCOM_SDX70_TXQ_OK);
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4012u, 0u, 43u, uim_pkt, sizeof(uim_pkt)) == QCOM_SDX70_TXQ_OK);
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DEL_CLIENT, 0x4099u, QRTR_NODE_BCAST, QRTR_PORT_CTRL, del_pkt, sizeof(del_pkt)) == QCOM_SDX70_TXQ_OK);
+    CHECK(txq.count == QCOM_SDX70_TX_PER_DEST_MAX + 3u);
+    CHECK(qcom_sdx70_txq_runnable_count(&txq, q) == 3u);
+
+    /* Non-HoL flush must deliver DMS, UIM, and DEL_CLIENT immediately past blocked (0, 65) */
+    lc.count = 0u;
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 3u);
+    CHECK(lc.pkts[0].dst_port_arg == 42u && lc.pkts[0].raw[QRTR_HDR_LEN + 7u] == 0x55u);
+    CHECK(lc.pkts[1].dst_port_arg == 43u && lc.pkts[1].raw[QRTR_HDR_LEN + 7u] == 0x66u);
+    CHECK(lc.pkts[2].src_port_arg == 0x4099u && lc.pkts[2].dst_node_arg == 0u && lc.pkts[2].dst_port_arg == QRTR_PORT_CTRL);
+    CHECK(pr23_rd32(lc.pkts[2].raw + 4) == QRTR_TYPE_DEL_CLIENT && pr23_rd32(lc.pkts[2].raw + 44) == 0u);
+    /* All 8 blocked (0, 65) packets stay queued with 0 drops and 0 runnable entries */
+    CHECK(txq.count == QCOM_SDX70_TX_PER_DEST_MAX);
+    CHECK(q->dropped == 0u);
+    CHECK(qcom_sdx70_txq_runnable_count(&txq, q) == 0u);
+
+    /* Idle-safe worker wait: tx_pending = hasRunnableTx (0) must NOT busy-spin at 5 ms */
+    QcomSdx70WorkerState ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.glink_up = 1u;
+    ws.tx_pending = qcom_sdx70_txq_runnable_count(&txq, q) ? 1u : 0u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_STEADY_MS);
+    ws.wan_open = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_WAN_IDLE_MS);
+
+    /* Same-destination strict FIFO when dynamically hitting high watermark mid-pass (port 70 at pending=9) */
+    for (uint32_t i = 0u; i < QRTR_TX_FLOW_HIGH - 1u; i++) {
+        CHECK(qrtr_send_data(q, 0x4020u, 0u, 70u, dummy_qmi, sizeof(dummy_qmi)) == 0);
+    }
+    CHECK(qrtr_flow_pending(q, 0u, 70u) == QRTR_TX_FLOW_HIGH - 1u);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        dummy_qmi[7] = (uint8_t)(0xb0u + i);
+        CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4020u, 0u, 70u, dummy_qmi, sizeof(dummy_qmi)) == QCOM_SDX70_TXQ_OK);
+    }
+    lc.count = 0u;
+    pr23_flush_txq(&txq, q, scratch);
+    /* Exactly packet 0xb0 sent (hitting pending=10); 0xb1 and 0xb2 remain queued in exact FIFO order */
+    CHECK(lc.count == 1u && lc.pkts[0].dst_port_arg == 70u && lc.pkts[0].raw[QRTR_HDR_LEN + 7u] == 0xb0u);
+    CHECK(qrtr_flow_blocked(q, 0u, 70u) == 1);
+    CHECK(qcom_sdx70_txq_runnable_count(&txq, q) == 0u);
+
+    /* GLINK link busy stops flush pass immediately, preserves runnable entry, and sets tx_pending = 1 */
+    uint8_t dms_busy[8] = { 0, 0x33, 0, 0x2d, 0, 1, 0, 0x77 };
+    CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4011u, 0u, 42u, dms_busy, sizeof(dms_busy)) == QCOM_SDX70_TXQ_OK);
+    lc.busy = 1;
+    lc.count = 0u;
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 0u && qcom_sdx70_txq_runnable_count(&txq, q) == 1u);
+    ws.tx_pending = 1u;
+    CHECK(qcom_sdx70_worker_timeout_ms(&ws) == QCOM_SDX70_WAIT_PENDING_MS);
+    lc.busy = 0;
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 1u && lc.pkts[0].dst_port_arg == 42u && lc.pkts[0].raw[QRTR_HDR_LEN + 7u] == 0x77u);
+    CHECK(qcom_sdx70_txq_runnable_count(&txq, q) == 0u);
+
+    /* Wire QRTR_TYPE_RESUME_TX for (0, 65) unblocks and flushes all 8 queued packets in exact FIFO order */
+    uint8_t resume_pkt[QRTR_HDR_LEN + QRTR_CTRL_LEN];
+    memset(resume_pkt, 0, sizeof(resume_pkt));
+    pr23_wr32(resume_pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(resume_pkt + 4, QRTR_TYPE_RESUME_TX);
+    pr23_wr32(resume_pkt + 8, 0u);
+    pr23_wr32(resume_pkt + 12, 65u);
+    pr23_wr32(resume_pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(resume_pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(resume_pkt + 28, 0x4010u);
+    pr23_wr32(resume_pkt + 32, QRTR_TYPE_RESUME_TX);
+    pr23_wr32(resume_pkt + 36, 0u);
+    pr23_wr32(resume_pkt + 40, 65u);
+    const uint32_t res_before = q->resumes_received;
+    qrtr_receive(q, resume_pkt, sizeof(resume_pkt));
+    CHECK(q->resumes_received == res_before + 1u);
+    CHECK(qrtr_flow_blocked(q, 0u, 65u) == 0);
+    CHECK(qcom_sdx70_txq_runnable_count(&txq, q) == QCOM_SDX70_TX_PER_DEST_MAX);
+
+    lc.count = 0u;
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == QCOM_SDX70_TX_PER_DEST_MAX);
+    for (uint32_t i = 0u; i < QCOM_SDX70_TX_PER_DEST_MAX; i++) {
+        CHECK(lc.pkts[i].dst_port_arg == 65u);
+        CHECK(lc.pkts[i].raw[QRTR_HDR_LEN + 7u] == (uint8_t)(0xa0u + i));
+    }
+    /* Port 70's 2 packets (0xb1, 0xb2) remain undisturbed; resume port 70 and verify exact FIFO */
+    CHECK(txq.count == 2u && qcom_sdx70_txq_runnable_count(&txq, q) == 0u);
+    pr23_wr32(resume_pkt + 40, 70u);
+    qrtr_receive(q, resume_pkt, sizeof(resume_pkt));
+    lc.count = 0u;
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 2u && lc.pkts[0].raw[QRTR_HDR_LEN + 7u] == 0xb1u && lc.pkts[1].raw[QRTR_HDR_LEN + 7u] == 0xb2u);
+    CHECK(txq.count == 0u && txq.used_mask == 0ull && q->dropped == 0u);
+
+    free(scratch);
+    free(pool);
+    free(q);
+    if (!failures) printf("PASS QRTR DEL_CLIENT Wire Format, Guaranteed Release & Non-HoL Flow-Aware TX Queue\n");
+}
+
+#ifdef __cplusplus
+/* ------------------------------------------------------------------ 20. PR #23 C++17: Poll Non-Starvation + WDS 0x00c8 Attach Profile */
+namespace pr23_commcenter_harness {
+
+struct FakeService {
+    unsigned stage;
+    bool in_reset;
+    unsigned messages[8];
+    unsigned msg_count;
+};
+
+struct PushedFrame {
+    uint32_t channel, len;
+    uint8_t data[256];
+};
+
+struct BbTxItem {
+    uint32_t local_port, node, port, len;
+    uint8_t data[128];
+    uint32_t generation;
+};
+
+static struct cbq_bridge bb_qmux;
+static struct cbs_device bb_sahara;
+static struct cbc_state bb_control;
+static struct { uint32_t count; } bb_ch[CBH_PUBLISHED];
+static constexpr uint32_t BB_QUEUE = 1024u;
+static XiguaBasebandControlContext bb_native_control;
+static XiguaBootstageSync bb_bootstage_sync;
+static unsigned bb_pci_bootstage;
+static FakeService gBasebandSvc, gPciControlSvc;
+static FakeService *bb_baseband_service = &gBasebandSvc;
+static FakeService *bb_pci_control = &gPciControlSvc;
+struct FakePdpClient { uint32_t handle; uint8_t active, start_pending, stop_pending; };
+static FakePdpClient bb_pdp_clients[CBQ_MAX_CLIENTS];
+static uint8_t bb_out[4096];
+static uint32_t gNowMs = 10000u;
+static volatile uint32_t native_xigua_abp[24];
+static volatile int32_t native_xigua_wds[32];
+static volatile uint32_t native_xigua_refresh[16];
+static uint32_t bb_sahara_images[1] = { 0x15u };
+static bool bb_boot_image_sent;
+static PushedFrame gPushed[32];
+static unsigned gPushedCount;
+static BbTxItem bb_txq[32];
+static uint32_t bb_tx_head, bb_tx_count;
+static constexpr uint32_t kBbTxCap = 32u;
+static constexpr unsigned CBP_MTU = 1500u;
+static constexpr unsigned kWdsStopLeadMs = 10000u, kWdsSetupLeadMs = 80000u;
+
+static inline uint32_t bb_now_ms() { return gNowMs; }
+static inline uint64_t bb_now_ms64() { return uint64_t(gNowMs); }
+static inline void bb_flush(uint32_t) {}
+static inline void bb_trace_frame(const char *, uint32_t, const uint8_t *, uint32_t) {}
+static inline void *IOMallocData(size_t sz) { return calloc(1u, sz); }
+namespace { bool bb_native_power_blocks_bootstate() { return false; } }
+static inline bool bb_cellular_has_time(uint32_t, unsigned) { return true; }
+static inline bool marbleCanStart() { return true; }
+static inline bool marbleDataLive(unsigned) { return true; }
+static inline unsigned mdTarget(unsigned) { return 1u; }
+static inline uint64_t mdCookie(unsigned) { return 0x100000101ull; }
+static inline uint16_t mwdsFirstTxn() { return 0x7900u; }
+static inline void marbleMonitor(QmWdsSession &, unsigned) {}
+static inline bool marbleMonitorReply(QmWdsSession &, const uint8_t *, unsigned) { return false; }
+static uint64_t mwdsCookie;
+
+static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
+{
+    if (gPushedCount < 32u) {
+        auto &f = gPushed[gPushedCount++];
+        f.channel = channel;
+        f.len = len <= sizeof(f.data) ? len : (uint32_t)sizeof(f.data);
+        if (f.len) memcpy(f.data, data, f.len);
+    }
+}
+
+static void bb_enqueue_owned(uint32_t channel, uint8_t *copy, uint32_t len)
+{
+    bb_push(channel, copy, len);
+    free(copy);
+}
+
+static bool bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t len)
+{
+    if (bb_tx_count >= kBbTxCap || !data || len > sizeof(bb_txq[0].data)) return false;
+    const uint32_t slot = local_port - CBQ_PORT_BASE;
+    if (slot >= CBQ_MAX_CLIENTS || !bb_qmux.client[slot].used) return false;
+    auto &e = bb_txq[(bb_tx_head + bb_tx_count++) % kBbTxCap];
+    e.local_port = local_port;
+    e.node = node;
+    e.port = port;
+    e.len = len;
+    e.generation = bb_qmux.generation[slot];
+    memcpy(e.data, data, len);
+    return true;
+}
+
+static void bb_txq_remove_at(uint32_t off)
+{
+    if (off == 0u) {
+        bb_tx_head = (bb_tx_head + 1u) % kBbTxCap;
+    } else {
+        for (uint32_t i = off; i + 1u < bb_tx_count; i++)
+            bb_txq[(bb_tx_head + i) % kBbTxCap] = bb_txq[(bb_tx_head + i + 1u) % kBbTxCap];
+    }
+    bb_tx_count--;
+}
+
+static int apply_bootstage(void *svc, unsigned stage)
+{
+    auto *s = static_cast<FakeService *>(svc);
+    s->in_reset = (stage == 0u);
+    s->stage = stage;
+    return 1;
+}
+
+static void bb_xigua_publish_bootstage(unsigned stage)
+{
+    if (stage == bb_pci_bootstage) return;
+    const unsigned updated = xigua_bootstage_sync_publish(&bb_bootstage_sync, stage, apply_bootstage);
+    if (updated && bb_bootstage_sync.published == stage)
+        bb_pci_bootstage = stage;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../commcenter/MarbleAbpOwner.inc"
+#include "../commcenter/CommCenterBootState.inc"
+#include "../commcenter/MarbleEmbedded.inc"
+#include "../commcenter/CommCenterAttachProfile.inc"
+#pragma clang diagnostic pop
+
+static void bb_carrier_reset() {}
+
+/* Non-HoL bb_txq drain mirroring coachz_baseband_poll() */
+static void drain_bb_txq(int (*send_fn)(uint32_t, uint32_t, uint32_t, const void *, uint32_t))
+{
+    struct { uint32_t node, port; } blocked[16];
+    uint32_t blocked_n = 0u;
+    for (uint32_t step = 0u; step < 16u; step++) {
+        BbTxItem cand = {};
+        uint32_t cand_off = 0u;
+        bool found = false;
+        for (uint32_t off = 0u; off < bb_tx_count; ) {
+            const BbTxItem &queued = bb_txq[(bb_tx_head + off) % kBbTxCap];
+            const uint32_t slot = queued.local_port - CBQ_PORT_BASE;
+            if (!(slot < bb_qmux.modem_slots && bb_qmux.client[slot].used &&
+                  bb_qmux.generation[slot] == queued.generation)) {
+                bb_txq_remove_at(off);
+                continue;
+            }
+            bool dst_blocked = false;
+            for (uint32_t b = 0u; b < blocked_n; b++) {
+                if (blocked[b].node == queued.node && blocked[b].port == queued.port) {
+                    dst_blocked = true;
+                    break;
+                }
+            }
+            if (dst_blocked) { off++; continue; }
+            cand = queued;
+            cand_off = off;
+            found = true;
+            break;
+        }
+        if (!found) break;
+        const int rc = send_fn(cand.local_port, cand.node, cand.port, cand.data, cand.len);
+        if (rc == 0) {
+            bb_txq_remove_at(cand_off);
+        } else if (rc == -EAGAIN) {
+            if (blocked_n < 16u) {
+                blocked[blocked_n].node = cand.node;
+                blocked[blocked_n].port = cand.port;
+                blocked_n++;
+            } else {
+                break;
+            }
+        } else {
+            bb_txq_remove_at(cand_off);
+        }
+    }
+}
+
+static QcomSdx70TxQueue *gBridgeTxq;
+static int bridge_send_to_txq(uint32_t local, uint32_t node, uint32_t port, const void *data, uint32_t len)
+{
+    const int qrc = qcom_sdx70_txq_enqueue(gBridgeTxq, QRTR_TYPE_DATA, local, node, port,
+                                           static_cast<const uint8_t *>(data), len);
+    return qrc == QCOM_SDX70_TXQ_OK ? 0 : -EAGAIN;
+}
+
+static void reset_env()
+{
+    cbq_init(&bb_qmux);
+    cbs_init(&bb_sahara, bb_sahara_images, 1u, 0x10000u);
+    bb_sahara.state = CBS_FINISHED;
+    cbc_init(&bb_control);
+    bb_control.powered = 1u;
+    memset(bb_ch, 0, sizeof(bb_ch));
+    bb_native_control = { 1ull, 0ull, 1u };
+    memset(&bb_bootstage_sync, 0, sizeof(bb_bootstage_sync));
+    gBasebandSvc = { 0u, true, {}, 0u };
+    gPciControlSvc = { 0u, true, {}, 0u };
+    bb_pci_bootstage = 0u;
+    xigua_bootstage_sync_register(&bb_bootstage_sync, XIGUA_CTRL_PCI_MAV, &gPciControlSvc, apply_bootstage);
+    memset(bb_pdp_clients, 0, sizeof(bb_pdp_clients));
+    memset((void *)native_xigua_abp, 0, sizeof(native_xigua_abp));
+    memset((void *)native_xigua_wds, 0, sizeof(native_xigua_wds));
+    memset((void *)native_xigua_refresh, 0, sizeof(native_xigua_refresh));
+    native_xigua_abp[0] = 1u;
+    native_xigua_wds[0] = 1;
+    bb_abp_reset = {};
+    maOwner = {};
+    bb_native_boot = {};
+    bb_native_boot_seen_epoch = 1ull;
+    bb_native_boot_ready_seen = false;
+    bb_native_boot_power_gated = 0u;
+    bb_embedded = {};
+    bb_embedded.epoch = 1ull;
+    bb_embedded.admitted = true;
+    memset(bb_attach_pending, 0, sizeof(bb_attach_pending));
+    bb_attach_applied = {};
+    bb_attach_reply_bytes = 0u;
+    bb_attach_permitted_epoch = 0ull;
+    bb_attach_permitted_since = 0u;
+    gPushedCount = 0u;
+    bb_tx_head = bb_tx_count = 0u;
+    gNowMs = 10000u;
+    cbq_server_new(&bb_qmux, 2u, 1u, 0u, 42u);       /* DMS at node 0 port 42 */
+    cbq_server_new(&bb_qmux, CBD_SVC_WDS, 1u, 0u, 44u); /* WDS at node 0 port 44 */
+    cbq_server_new(&bb_qmux, 5u, 1u, 0u, 65u);       /* Stalled peer service at node 0 port 65 */
+}
+
+static void run()
+{
+    /* ---- Part A (Fix 3): ABP reset + bootstage 0 -> 3 completes while (0, 65) is flow-blocked ---- */
+    reset_env();
+    struct Pr23LinkCtx lc = {};
+    struct qrtr_state *q = (struct qrtr_state *)calloc(1u, sizeof(*q));
+    QcomSdx70TxEntry *pool = (QcomSdx70TxEntry *)calloc(QCOM_SDX70_TX_QUEUE_SLOTS, sizeof(*pool));
+    QcomSdx70TxEntry *scratch = (QcomSdx70TxEntry *)calloc(1u, sizeof(*scratch));
+    CHECK(q && pool && scratch);
+    qrtr_init(q, QRTR_LOCAL_NODE, pr23_fake_link_send, nullptr, &lc);
+    uint8_t hello[QRTR_CTRL_LEN] = { QRTR_TYPE_HELLO, 0, 0, 0, QRTR_LOCAL_NODE };
+    CHECK(qrtr_send(q, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_HELLO, hello, sizeof(hello)) == 0);
+    q->remote_node = 0u;
+    q->remote_node_known = 1u;
+
+    /* Saturate (0, 65) flow and fill its 8-slot per-destination cap in gTxQueue */
+    uint8_t stall_sdu[8] = { 0, 1, 0, 0x20, 0, 1, 0, 0 };
+    for (uint32_t i = 0u; i < QRTR_TX_FLOW_HIGH; i++)
+        CHECK(qrtr_send_data(q, 0x4010u, 0u, 65u, stall_sdu, sizeof(stall_sdu)) == 0);
+    QcomSdx70TxQueue txq;
+    qcom_sdx70_txq_init(&txq, pool);
+    gBridgeTxq = &txq;
+    for (uint32_t i = 0u; i < QCOM_SDX70_TX_PER_DEST_MAX; i++)
+        CHECK(qcom_sdx70_txq_enqueue(&txq, QRTR_TYPE_DATA, 0x4010u, 0u, 65u, stall_sdu, sizeof(stall_sdu)) == QCOM_SDX70_TXQ_OK);
+    CHECK(txq.count == QCOM_SDX70_TX_PER_DEST_MAX && qcom_sdx70_txq_runnable_count(&txq, q) == 0u);
+
+    /* Also put 3 packets for saturated (0, 65) at the HEAD of bb_txq (simulating backlog ahead of DMS) */
+    const int stall_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, 5u);
+    CHECK(stall_slot >= 0);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        stall_sdu[7] = uint8_t(0xc0u + i);
+        CHECK(bb_queue_tx(CBQ_PORT_BASE + unsigned(stall_slot), 0u, 65u, stall_sdu, sizeof(stall_sdu)));
+    }
+
+    /* Start bootstage at 3, then trigger ABP reset -> drops bootstage 3 -> 0, BasebandInReset = true */
+    bb_xigua_publish_bootstage(3u);
+    CHECK(bb_pci_bootstage == 3u && gPciControlSvc.stage == 3u && !gPciControlSvc.in_reset);
+    maReset();
+    CHECK(bb_abp_reset.pending && bb_pci_bootstage == 0u && gPciControlSvc.stage == 0u && gPciControlSvc.in_reset);
+
+    /* Tick 1: un-gated poll emits kAbpResetDetected even though txq.count == 8 */
+    const unsigned msg1 = maPoll();
+    CHECK(msg1 == kAbpResetDetected);
+    /* Simulate Sahara reload completion after reset notification */
+    bb_sahara.state = CBS_FINISHED;
+
+    /* Tick 2: maPoll() queues DMS GetOperatingMode BEHIND the 3 saturated (0, 65) packets in bb_txq.
+     * Non-HoL bb_txq drain skips (0, 65) without dropping them and delivers DMS into txq;
+     * non-HoL flushTxQueue transmits DMS immediately past the 8 blocked (0, 65) packets! */
+    lc.count = 0u;
+    CHECK(maPoll() == 0u && bb_abp_reset.dms_slot >= 0);
+    drain_bb_txq(bridge_send_to_txq);
+    CHECK(bb_tx_count == 3u); /* all 3 saturated (0, 65) packets preserved in bb_txq */
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 1u && lc.pkts[0].dst_port_arg == 42u);
+    const uint16_t reset_dms_txn = cbd_rd16(lc.pkts[0].raw + QRTR_HDR_LEN + 1u);
+    CHECK(reset_dms_txn == bb_abp_reset.transaction);
+
+    /* Deliver MPSS DMS operating_mode = 0 reply -> maReply + maPoll completes reset transaction */
+    uint8_t dms_rsp[18] = {
+        2, (uint8_t)reset_dms_txn, (uint8_t)(reset_dms_txn >> 8), 0x2d, 0, 11, 0,
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x01, 1, 0, 0 /* operating_mode = 0 (ONLINE) */
+    };
+    if (bb_abp_reset.dms_slot >= 0) {
+        const cbq_result r_reset = {
+            CBQ_TO_HOST, sizeof(dms_rsp), 0u, 42u, CBQ_PORT_BASE + unsigned(bb_abp_reset.dms_slot),
+            CBQ_INTERNAL, 2u, bb_qmux.client[bb_abp_reset.dms_slot].cid
+        };
+        CHECK(maReply(r_reset, dms_rsp, sizeof(dms_rsp)));
+    }
+    CHECK(maPoll() == 0u && !bb_abp_reset.pending);
+
+    /* Native boot client now polls DMS, gets reply -> bootstage 0 -> 3, BasebandInReset 1 -> 0, kAbpAliveDetected! */
+    lc.count = 0u;
+    bb_native_boot_poll();
+    drain_bb_txq(bridge_send_to_txq);
+    pr23_flush_txq(&txq, q, scratch);
+    CHECK(lc.count == 1u && lc.pkts[0].dst_port_arg == 42u);
+    const uint16_t boot_dms_txn = cbd_rd16(lc.pkts[0].raw + QRTR_HDR_LEN + 1u);
+    dms_rsp[1] = (uint8_t)boot_dms_txn;
+    dms_rsp[2] = (uint8_t)(boot_dms_txn >> 8);
+    CHECK(bb_native_boot.slot >= 0);
+    if (bb_native_boot.slot >= 0) {
+        const cbq_result r_boot = {
+            CBQ_TO_HOST, sizeof(dms_rsp), 0u, 42u, CBQ_PORT_BASE + unsigned(bb_native_boot.slot),
+            CBQ_INTERNAL, 2u, bb_qmux.client[bb_native_boot.slot].cid
+        };
+        CHECK(bb_native_boot_reply(r_boot, 0u, 42u, dms_rsp, sizeof(dms_rsp)));
+    }
+    const unsigned alive = maBootEvent(bb_native_boot_event());
+    CHECK(alive == kAbpAliveDetected);
+    CHECK(bb_pci_bootstage == 3u && gPciControlSvc.stage == 3u && !gPciControlSvc.in_reset);
+    /* Meanwhile (0, 65) is STILL flow-blocked in txq with zero drops and exact FIFO preserved */
+    CHECK(txq.count == QCOM_SDX70_TX_PER_DEST_MAX && bb_tx_count == 3u && q->dropped == 0u);
+    CHECK(bb_txq[bb_tx_head % kBbTxCap].data[7] == 0xc0u);
+    CHECK(bb_txq[(bb_tx_head + 1u) % kBbTxCap].data[7] == 0xc1u);
+    CHECK(bb_txq[(bb_tx_head + 2u) % kBbTxCap].data[7] == 0xc2u);
+
+    free(scratch);
+    free(pool);
+    free(q);
+
+    /* ---- Part B (Fix 4): FIPS 180-4 SHA-256 + WDS 0x00c8 Allowed + CommCenterAttachProfile ---- */
+    reset_env();
+    /* Verify NIST FIPS 180-4 SHA-256 vectors */
+    {
+        uint8_t d[32];
+        const uint8_t exp_empty[32] = {
+            0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
+            0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55
+        };
+        bb_carrier_sha256(reinterpret_cast<const uint8_t *>(""), 0u, d);
+        CHECK(memcmp(d, exp_empty, 32u) == 0);
+
+        const uint8_t exp_abc[32] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+        };
+        bb_carrier_sha256(reinterpret_cast<const uint8_t *>("abc"), 3u, d);
+        CHECK(memcmp(d, exp_abc, 32u) == 0);
+
+        const char *vec2 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        const uint8_t exp_vec2[32] = {
+            0xcf,0x5b,0x16,0xa7,0x78,0xaf,0x83,0x80,0x03,0x6c,0xe5,0x9e,0x7b,0x04,0x92,0x37,
+            0x0b,0x24,0x9b,0x11,0xe8,0xf0,0x7a,0x51,0xaf,0xac,0x45,0x03,0x7a,0xfe,0xe9,0xd1
+        };
+        bb_carrier_sha256(reinterpret_cast<const uint8_t *>(vec2), 112u, d);
+        CHECK(memcmp(d, exp_vec2, 32u) == 0);
+    }
+
+    /* Check bb_embedded_host_allowed(): 0x00c8 MUST be allowed; Start(0x20)/Stop(0x21) stay blocked */
+    uint8_t attach_req[15] = {
+        CBQ_QMI_REQUEST, 0x01, 0x00, 0xc8, 0x00, 8, 0,
+        0x10, 5, 0, 'c', 'm', 'n', 'e', 't'
+    };
+    uint8_t start_req[7] = { CBQ_QMI_REQUEST, 0x02, 0x00, 0x20, 0x00, 0, 0 };
+    uint8_t stop_req[7]  = { CBQ_QMI_REQUEST, 0x03, 0x00, 0x21, 0x00, 0, 0 };
+    CHECK(bb_embedded_host_allowed(CBD_SVC_WDS, attach_req, sizeof(attach_req)) == true);
+    CHECK(bb_embedded_host_allowed(CBD_SVC_WDS, start_req, sizeof(start_req)) == false);
+    CHECK(bb_embedded_host_allowed(CBD_SVC_WDS, stop_req, sizeof(stop_req)) == false);
+
+    /* Allocate host WDS client */
+    const int wds_slot = cbq_client_alloc(&bb_qmux, 0u, CBD_SVC_WDS);
+    CHECK(wds_slot >= 0);
+    const uint32_t wds_local = CBQ_PORT_BASE + unsigned(wds_slot);
+    const cbq_result r_wds_req = {
+        CBQ_TO_MODEM, sizeof(attach_req), 0u, 44u, wds_local, 0u, CBD_SVC_WDS, bb_qmux.client[wds_slot].cid
+    };
+
+    /* First 0x00c8 must forward to MPSS (not answered from cache) and hold bearer start while pending */
+    CHECK(!bb_attach_answer(r_wds_req, attach_req));
+    bb_attach_record_request(r_wds_req, attach_req);
+    CHECK(!bb_attach_before_bearer(gNowMs));
+
+    /* If MPSS returns QMI ERROR (0x5e), MUST NOT cache reply */
+    uint8_t attach_err_rsp[14] = {
+        CBQ_QMI_RESPONSE, 0x01, 0x00, 0xc8, 0x00, 7, 0,
+        0x02, 4, 0, 1, 0, 0x5e, 0
+    };
+    const cbq_result r_wds_rsp = {
+        CBQ_TO_HOST, sizeof(attach_err_rsp), 0u, 0u, wds_local, 0u, CBD_SVC_WDS, bb_qmux.client[wds_slot].cid
+    };
+    bb_attach_observe(r_wds_rsp, 44u, attach_err_rsp, sizeof(attach_err_rsp));
+    CHECK(bb_attach_reply_bytes == 0u);
+
+    /* Second 0x00c8 forwarded to MPSS, MPSS returns QMI SUCCESS -> cached, bb_attach_before_bearer == true */
+    attach_req[1] = 0x02u;
+    CHECK(!bb_attach_answer(r_wds_req, attach_req));
+    bb_attach_record_request(r_wds_req, attach_req);
+    CHECK(!bb_attach_before_bearer(gNowMs));
+    uint8_t attach_ok_rsp[14] = {
+        CBQ_QMI_RESPONSE, 0x02, 0x00, 0xc8, 0x00, 7, 0,
+        0x02, 4, 0, 0, 0, 0, 0
+    };
+    bb_attach_observe(r_wds_rsp, 44u, attach_ok_rsp, sizeof(attach_ok_rsp));
+    CHECK(bb_attach_reply_bytes == sizeof(attach_ok_rsp));
+    CHECK(bb_attach_before_bearer(gNowMs));
+
+    /* Simulate virtual Apple reset while physical embedded bearer stays active */
+    bb_embedded.session.epoch = 1ull;
+    bb_embedded.admitted = true;
+    bb_embedded.closed = false;
+    gPushedCount = 0u;
+    attach_req[1] = 0x21u; attach_req[2] = 0x43u; /* txn = 0x4321 */
+    CHECK(bb_attach_answer(r_wds_req, attach_req));
+    CHECK(gPushedCount == 1u && gPushed[0].channel == CBH_QMUX1);
+    CHECK(gPushed[0].len == CBQ_HDR + sizeof(attach_ok_rsp));
+    CHECK(gPushed[0].data[CBQ_HDR] == CBQ_QMI_RESPONSE);
+    CHECK(cbd_rd16(gPushed[0].data + CBQ_HDR + 1u) == 0x4321u);
+    CHECK(cbd_rd16(gPushed[0].data + CBQ_HDR + 3u) == kWdsSetAttachProfile);
+    CHECK(cbd_error(gPushed[0].data + CBQ_HDR, sizeof(attach_ok_rsp)) == 0u);
+
+    /* Different TLV payload MUST NOT hit cache; recording it clears previous proof until MPSS confirms */
+    uint8_t attach_req2[15] = {
+        CBQ_QMI_REQUEST, 0x22, 0x43, 0xc8, 0x00, 8, 0,
+        0x10, 5, 0, 'c', 'm', 'w', 'a', 'p'
+    };
+    CHECK(!bb_attach_answer(r_wds_req, attach_req2));
+    bb_attach_record_request(r_wds_req, attach_req2);
+    CHECK(bb_attach_reply_bytes == 0u);
+
+    /* Overlapping concurrent 0x00c8 request marks both overlapped -> MUST NOT cache even on success */
+    uint8_t attach_req3[15];
+    memcpy(attach_req3, attach_req2, sizeof(attach_req3));
+    attach_req3[1] = 0x23u;
+    bb_attach_record_request(r_wds_req, attach_req3);
+    attach_ok_rsp[1] = 0x22u; attach_ok_rsp[2] = 0x43u;
+    bb_attach_observe(r_wds_rsp, 44u, attach_ok_rsp, sizeof(attach_ok_rsp));
+    attach_ok_rsp[1] = 0x23u; attach_ok_rsp[2] = 0x43u;
+    bb_attach_observe(r_wds_rsp, 44u, attach_ok_rsp, sizeof(attach_ok_rsp));
+    CHECK(bb_attach_reply_bytes == 0u);
+
+    /* Confirm clean write, then verify DEL_SERVER invalidates cached reply */
+    attach_req2[1] = 0x24u; attach_req2[2] = 0x43u;
+    bb_attach_record_request(r_wds_req, attach_req2);
+    attach_ok_rsp[1] = 0x24u; attach_ok_rsp[2] = 0x43u;
+    bb_attach_observe(r_wds_rsp, 44u, attach_ok_rsp, sizeof(attach_ok_rsp));
+    CHECK(bb_attach_reply_bytes == sizeof(attach_ok_rsp));
+    bb_attach_peer_removed(0u, 44u);
+    CHECK(bb_attach_reply_bytes == 0u);
+    CHECK(!bb_attach_answer(r_wds_req, attach_req2));
+}
+
+} // namespace pr23_commcenter_harness
+
+static void test_poll_non_starvation_and_wds_attach_profile(void)
+{
+    pr23_commcenter_harness::run();
+    if (!failures) printf("PASS Poll Non-Starvation (ABP Reset + Bootstage 0->3) & WDS 0x00c8 CommCenterAttachProfile\n");
+}
+#endif
+
+static void test_qrtr_flow_leak_and_err_eviction(void)
+{
+    struct Pr23LinkCtx lc;
+    memset(&lc, 0, sizeof(lc));
+    struct qrtr_state *q = (struct qrtr_state *)calloc(1, sizeof(*q));
+    CHECK(q != NULL);
+    if (!q) return;
+    qrtr_init(q, QRTR_LOCAL_NODE, pr23_fake_link_send, NULL, &lc);
+    q->hello_sent = 1;
+    q->remote_node = 0u;
+    q->remote_node_known = 1;
+
+    /* 1. Send 1 packet (< QRTR_TX_FLOW_LOW=5, so no RESUME_TX ever arrives) to 100 distinct ports:
+     *    previously QRTR_MAX_FLOWS=48 overflowed on port 49 with "table full" -> QRTR_SEND_ERR! */
+    uint8_t dummy[8] = { 0, 1, 0, 2, 0, 0, 0, 0 };
+    for (uint32_t port = 1000u; port < 1100u; port++) {
+        CHECK(qrtr_send_data(q, 0x4001u, 0u, port, dummy, sizeof(dummy)) == 0);
+        CHECK(qrtr_flow_pending(q, 0u, port) == 1u);
+    }
+    CHECK(q->dropped == 0u);
+
+    /* 2. DEL_CLIENT frees the exact (node, port) flow slot (Linux net/qrtr/af_qrtr.c) */
+    uint8_t pkt[QRTR_HDR_LEN + QRTR_CTRL_LEN];
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_DEL_CLIENT);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 4, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 8, 1050u);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1050u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1051u) == 1u);
+
+    /* 3. DEL_SERVER frees the (node, port) flow slot */
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_DEL_SERVER);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_DEL_SERVER);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 4, 42u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 8, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 12, 0u);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 16, 1051u);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1051u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1052u) == 1u);
+
+    /* 4. BYE frees all flows for src_node without touching other nodes */
+    CHECK(qrtr_send_data(q, 0x4001u, 3u, 77u, dummy, sizeof(dummy)) == 0);
+    CHECK(qrtr_flow_pending(q, 3u, 77u) == 1u);
+    memset(pkt, 0, sizeof(pkt));
+    pr23_wr32(pkt + 0, QRTR_PROTO_VER_1);
+    pr23_wr32(pkt + 4, QRTR_TYPE_BYE);
+    pr23_wr32(pkt + 8, 0u);
+    pr23_wr32(pkt + 12, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + 20, QRTR_CTRL_LEN);
+    pr23_wr32(pkt + 24, QRTR_LOCAL_NODE);
+    pr23_wr32(pkt + 28, QRTR_PORT_CTRL);
+    pr23_wr32(pkt + QRTR_HDR_LEN + 0, QRTR_TYPE_BYE);
+    qrtr_receive(q, pkt, sizeof(pkt));
+    CHECK(qrtr_flow_pending(q, 0u, 1000u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 0u, 1099u) == 0xffffffffu);
+    CHECK(qrtr_flow_pending(q, 3u, 77u) == 1u);
+
+    free(q);
+    if (!failures) printf("PASS QRTR Flow Table Capacity (256), DEL_CLIENT/DEL_SERVER/BYE Cleanup\n");
+}
+
 int main(void)
 {
     test_control_context_64bit();
@@ -3129,9 +4434,13 @@ int main(void)
     test_sdx70_diag_snapshot();
     test_tftp_rfs_protocol_compliance();
     test_uim_coldboot_provisioning_and_recovery();
+    test_iccid_validation_and_carrier_nas_resume();
+    test_qrtr_del_client_and_non_hol_txq();
+    test_qrtr_flow_leak_and_err_eviction();
 #ifdef __cplusplus
     test_wan_open_and_second_filter_rule();
     test_ims_verify_stop_and_dsds_and_voice();
+    test_poll_non_starvation_and_wds_attach_profile();
 #endif
     return failures ? 1 : 0;
 }
