@@ -1158,7 +1158,8 @@ static int basebandQrtrDelClient(uint32_t local)
     ctrl[4] = uint8_t(kLocalNode);
     ctrl[8] = uint8_t(local); ctrl[9] = uint8_t(local >> 8);
     ctrl[10] = uint8_t(local >> 16); ctrl[11] = uint8_t(local >> 24);
-    const int rc = qrtrEmit(QCOM_QRTR_DEL_CLIENT, QCOM_QRTR_PORT_CTRL,
+    /* Linux sends DEL_CLIENT from the closed client port, not the control port. */
+    const int rc = qrtrEmit(QCOM_QRTR_DEL_CLIENT, local,
                             QCOM_QRTR_NODE_BROADCAST, QCOM_QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
     if (rc) {
         static uint32_t fails;

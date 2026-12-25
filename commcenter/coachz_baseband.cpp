@@ -209,7 +209,7 @@ static void bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32
     count = ++bb_trace_count[at];
     break;
   }
-  const bool always = service == CBE_SVC_UIM || service == CBE_SVC_VINYL || service == CBD_SVC_WDS;
+  const bool always = service == CBE_SVC_UIM || service == CBE_SVC_VINYL || service == CBD_SVC_WDS || service == 9u;
   if (!always && count > 6u && (count & (count - 1u))) return;
   if (bb_trace_lines >= BB_TRACE_BUDGET) { bb_trace_held++; return; }
   bb_trace_lines++;
@@ -646,7 +646,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     printf("COACHZ baseband: CTL Sync ch %u freed %u -> %u host clients (dropped %u)\n",
            channel, host_before, host_after, bb_qmux.dropped);
   }
-  if (r.kind == CBQ_TO_HOST && r.service == 0u && ctl_service == 9u) {
+  if (r.kind == CBQ_TO_HOST && r.service == 9u && ctl_msg == 0x22u) {
     static uint32_t voice_alloc_logs;
     if (voice_alloc_logs++ < 48u) {
       unsigned host = 0u, internal = 0u, pending = 0u;
@@ -1663,9 +1663,12 @@ extern "C" void coachz_baseband_new_server(uint32_t service, uint32_t version_in
   bb_init();
   IOLockLock(bb_lock);
   const auto *previous=cbq_server_find(&bb_qmux,service);
-  if ((service==CBD_SVC_DPM || service==CBD_SVC_WDA) && previous &&
-      previous->instance==(version_instance>>8) && (previous->node!=node || previous->port!=port)) {
-    marble_data_retire();
+  if (previous && previous->instance==(version_instance>>8) &&
+      (previous->node!=node || previous->port!=port)) {
+    /* A restarted modem service re-announces the same instance on a new port. The old entry would
+       still win cbq_server_find's lowest-instance choice if kept, sending every request to the dead
+       port (no response, no RESUME_TX). Drop it before adding the new port. */
+    if (service==CBD_SVC_DPM || service==CBD_SVC_WDA) marble_data_retire();
     cbq_server_del(&bb_qmux,service,previous->node,previous->port);
   }
   cbq_server_new(&bb_qmux, service, version_instance, node, port);
@@ -1796,6 +1799,11 @@ extern "C" void coachz_baseband_poll(void)
   if (bb_del_client) {
     for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i)
       if (bb_qmux.client[i].release_pending) release_slots[r++] = i;
+  }
+  if (r) {
+    static uint32_t del_logs;
+    if (del_logs++ < 24u || !(r & 15u))
+      printf("COACHZ qrtr: del_client drain pending=%u\n", r);
   }
   if (r == 0) {
     while (bb_tx_count && n < 16) {

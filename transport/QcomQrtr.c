@@ -138,8 +138,10 @@ int qrtr_send_del_client(struct qrtr_state *q, uint32_t local_port)
     wr32(body + 0, QRTR_TYPE_DEL_CLIENT);
     wr32(body + 4, q->local_node);
     wr32(body + 8, local_port);
-    /* The peer is told over the broadcast node, as Linux's qrtr_port_remove does. */
-    return qrtr_send_from(q, QRTR_PORT_CTRL, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_DEL_CLIENT, body, sizeof body);
+    /* Linux's qrtr_port_remove sends DEL_CLIENT from the port being closed (from = ipc->us), so the
+       header's source port is the client port, not the control port. The broadcast destination is
+       the control port, as before. */
+    return qrtr_send_from(q, local_port, QRTR_NODE_BCAST, QRTR_PORT_CTRL, QRTR_TYPE_DEL_CLIENT, body, sizeof body);
 }
 
 /* Builds the control body a control packet carries.
