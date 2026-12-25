@@ -56,6 +56,10 @@ static void mvWithdraw() {
     const auto prevLocal = __atomic_exchange_n(&mvLocal, 0ULL, __ATOMIC_ACQ_REL);
     const auto early = __atomic_exchange_n(&mvEarly, 0ULL, __ATOMIC_ACQ_REL);
     const unsigned prevSub = mvCall.sub;
+    static uint32_t withdraw_logs;
+    if ((prevLocal || early) && withdraw_logs++ < 32u)
+        printf("COACHZ voice: lease withdraw local %u early %u sub %u\n",
+               prevLocal ? 1u : 0u, early ? 1u : 0u, prevSub);
     mvCall.clear();
     native_xigua_call_ui[11] = native_xigua_call_ui[12] = 0;
     const auto prevGrant = __atomic_exchange_n(&mvGrant, 0ULL, __ATOMIC_ACQ_REL);
@@ -170,6 +174,14 @@ static uint64_t mvSystemDemand(int count) {
     const bool single = count == 1 && mvBoardSingle[sub] && mvHostSingle[sub] && !mtCallsFor(sub).overflow &&
         !mvHostTable.overflow && now - __atomic_load_n(mvFresh + sub, __ATOMIC_ACQUIRE) < mvLeaseMs;
     const uint32_t vsid = qcom_sdx70_vsid_for_sub(sub);
+    static uint32_t demand_logs;
+    if (demand_logs++ < 96u)
+        printf("COACHZ voice: demand op 0x%x sub %u cnt %d single %u board %u/%u/%u host %u/%u/%u ack %u conn %u fresh %d\n",
+               mvCall.operation, sub, count, single ? 1u : 0u,
+               board.epoch ? board.id : 0u, board.state, board.direction,
+               host.epoch ? host.id : 0u, host.state, host.direction,
+               mvCall.acknowledged ? 1u : 0u, mvCall.connected ? 1u : 0u,
+               int32_t(now - __atomic_load_n(mvFresh + sub, __ATOMIC_ACQUIRE)));
     if (mvCall.downlink(board, host, single)) {
         const auto word = xigua_voice_pack(board);
         if (__atomic_exchange_n(&mvEarly, word, __ATOMIC_ACQ_REL) != word) {
@@ -191,8 +203,13 @@ static uint64_t mvSystemDemand(int count) {
     native_xigua_call_ui[12] = 0;
     const auto packed = xigua_voice_pack(board);
     const auto prev = __atomic_exchange_n(&mvGrant, packed, __ATOMIC_ACQ_REL);
-    if (prev != packed && gVoiceCallbacks.on_call_grant)
+    if (prev != packed && gVoiceCallbacks.on_call_grant) {
+        static uint32_t grant_logs;
+        if (grant_logs++ < 32u)
+            printf("COACHZ voice: lease grant sub %u vsid %#x packed %#x\n",
+                   sub, vsid, (unsigned)(packed >> 32));
         gVoiceCallbacks.on_call_grant(gVoiceCallbacks.context, packed, sub, vsid);
+    }
     return packed;
 }
 
@@ -204,13 +221,27 @@ static void mvSent(unsigned slot, const cbq_result &r, const uint8_t *p) {
     ++v[op == 0x20 ? 2 : (op == 0x22 ? 3 : 4)];
     const auto &b = bb_voice_bindings[slot];
     const unsigned sub = b.sub;
-    if (sub > 1) { mvWithdraw(); return; }
-    if (op == 0x21) { mvWithdrawLine(sub); return; }
+    static uint32_t sent_logs;
+    if (sub > 1) {
+        if (sent_logs++ < 64u)
+            printf("COACHZ voice: lease sent badsub op 0x%x sub %u\n", op, sub);
+        mvWithdraw(); return;
+    }
+    if (op == 0x21) {
+        if (sent_logs++ < 64u)
+            printf("COACHZ voice: lease sent end op 0x21 sub %u\n", sub);
+        mvWithdrawLine(sub); return;
+    }
     const bool busy = mvCall.operation || mtLineBusy(mtCallsFor(1 - sub));
     mvWithdraw();
     if (busy || b.state != VoiceBindingState::Confirmed || !mvCurrent(slot) ||
         b.suspended || !b.route || b.node != r.node || b.port != r.port || !mtLive(mt[sub][2], sub).signalling() ||
         !mvCall.request(b.epoch, b.route, slot, b.generation, p, r.len, bb_now_ms(), sub)) {
+        if (sent_logs++ < 64u)
+            printf("COACHZ voice: lease sent reject op 0x%x sub %u busy %u bstate %u susp %u route %u live %u node %u/%u port %u/%u\n",
+                   op, sub, busy ? 1u : 0u, unsigned(b.state), b.suspended ? 1u : 0u, b.route,
+                   mtLive(mt[sub][2], sub).signalling() ? 1u : 0u,
+                   b.node, r.node, b.port, r.port);
         ++v[14]; return;
     }
     if (op == 0x22) {
@@ -225,14 +256,21 @@ static void mvSent(unsigned slot, const cbq_result &r, const uint8_t *p) {
         ++v[14]; mvWithdraw(); return;
     }
     ++v[5]; v[12] = 1;
+    if (sent_logs++ < 64u)
+        printf("COACHZ voice: lease sent ok op 0x%x sub %u id %u\n", op, sub, unsigned(mvCall.id));
 }
 
 static void mvResponse(unsigned slot, const uint8_t *p, unsigned n) {
     if (!mvCall.operation || slot != mvCall.slot || mvCall.acknowledged ||
         cbd_rd16(p + 3) != mvCall.operation || cbd_rd16(p + 1) != mvCall.txn)
         return;
+    static uint32_t response_logs;
+    const unsigned op = mvCall.operation;
     if (mvCall.operation == 0x20) ++native_xigua_dial_setup[4];
-    if (!mvCall.response(slot, bb_qmux.generation[slot], p, n, bb_now_ms())) {
+    const bool ok = mvCall.response(slot, bb_qmux.generation[slot], p, n, bb_now_ms());
+    if (response_logs++ < 64u)
+        printf("COACHZ voice: lease resp op 0x%x slot %u ok %u\n", op, slot, ok ? 1u : 0u);
+    if (!ok) {
         ++native_xigua_call_ui[7]; mvWithdraw(); return;
     }
     if (mvCall.operation == 0x20) ++native_xigua_dial_setup[5];
