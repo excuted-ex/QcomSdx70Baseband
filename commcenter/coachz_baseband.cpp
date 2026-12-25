@@ -476,6 +476,19 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
         return;
       }
       bb_voice_alias_unbind(slot);
+    } else if (cbd_rd16(sdu + 3) == 0x3u && bb_voice_alias_slot_current(slot)) {
+      /* Indication Register is client-scoped state on the modem. The
+         primary host client sends its own register; forwarding an alias
+         client's register onto the primary port would overwrite/duplicate
+         it and can stop Call Status (0x2e) delivery to the host. Answer the
+         alias locally with success and leave the modem registration alone. */
+      static uint32_t alias_ireg_logs;
+      if (alias_ireg_logs++ < 16u)
+        printf("COACHZ voice: alias ireg cid %u sub %u -> local success\n",
+               unsigned(r.cid), unsigned(bb_voice_alias_sub[slot] - 1u));
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, BB_FRAME_MAX);
+      if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+      return;
     } else if (bb_voice_alias_route(r, sdu, r.len)) {
       return;
     }
@@ -1789,6 +1802,10 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     mdObserve(r,src_port,static_cast<const uint8_t *>(body),size);
     mpObserve(r,src_port,static_cast<const uint8_t *>(body),size);
     bb_uim_recovery_observe(r,src_node,src_port,static_cast<const uint8_t *>(body),size);
+    if (bb_voice_direct_2e_duplicate(r, static_cast<const uint8_t *>(body), size)) {
+      IOLockUnlock(bb_lock);
+      return 1;
+    }
     bb_voice_status_reply(r,src_node,src_port,bb_out+CBQ_HDR,size);
     // A temporary eUICC card-status indication is not the restored logical SIM.
     const uint8_t *sdu = static_cast<const uint8_t *>(body);

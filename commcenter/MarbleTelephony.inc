@@ -28,6 +28,7 @@ static void mtProgress(unsigned sub,const uint8_t *p,unsigned n,int count) {
 }
 static uint64_t mvSystemDemand(int);
 static void mvNoteBoard(unsigned,const uint8_t *,unsigned,int);
+static void bb_voice_mirror_internal_2e(uint32_t node,uint32_t port,unsigned sub,const uint8_t *p,unsigned n);
 namespace {
 struct MarbleTelClient {
     uint64_t epoch,cookie;
@@ -192,6 +193,7 @@ static bool mtLineReply(unsigned sub,const cbq_result &r,uint32_t node,uint32_t 
                 mvNoteBoard(sub,p,n,count);
                 mtEvents(events,table,unsigned(count),unsigned(rat),sub);
                 mtPublishVoice(sub?-1:count);
+                bb_voice_mirror_internal_2e(node,port,sub,p,n);
             } else {
                 mvNoteBoard(sub,nullptr,0,0);
                 mtPublishVoice(sub?-1:0);

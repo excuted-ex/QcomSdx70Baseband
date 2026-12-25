@@ -16,6 +16,7 @@ struct VoiceBinding {
 static VoiceBinding bb_voice_bindings[CBQ_MAX_CLIENTS];
 static uint32_t bb_voice_sub_calls[2][16 * 3];
 static unsigned bb_voice_sub_count[2];
+static int bb_voice_host_primary[2] = {-1, -1};
 
 static XiguaVoiceCallTable mvHostTable;
 static uint32_t mvSource[2]; // source QRTR slot + 1, zero when withdrawn
@@ -351,6 +352,7 @@ static void bb_voice_bind_sent(const cbq_result &r, const uint8_t *original, con
       }
     }
     if (cbd_rd16(original + 3)!=0x44) {mvSent(slot,r,wire);return;}
+    if (r.len >= 11 && original[10] <= 1) bb_voice_host_primary[original[10]] = (int)slot;
     bb_voice_alias_unbind(slot);
     mvDrop(slot);
     if (native_xigua_voice2[0] && r.len == 11 && wire[0]==CBQ_QMI_REQUEST &&
@@ -443,4 +445,114 @@ static void bb_voice_status_reply(const cbq_result &r, uint32_t node, uint32_t p
         mvNoteHost(sub,sdu,size,calls[0]);
         mvFormatCalls(sdu+(calls-sdu),sub);
     }
+}
+
+/* Host-visible All Call Status (0x2e) delivery. The SDX70 Voice service can
+ * send a call-status indication to the bridge's own MTCalls client only (or
+ * duplicate it to a host client). Mirror the internal copy to the primary
+ * host Voice client of the subscription, and deduplicate by raw SDU hash so
+ * every modem indication reaches CommCenter exactly once regardless of which
+ * modem client received it. */
+struct Voice2eSeen {
+    uint64_t hash;
+    uint32_t ms;
+    uint16_t size;
+    uint8_t valid;
+};
+static Voice2eSeen bb_voice_direct_2e[2], bb_voice_internal_2e[2];
+
+static uint64_t bb_voice_2e_hash(const uint8_t *p, unsigned n)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static bool bb_voice_2e_recent(const Voice2eSeen &seen, uint32_t now,
+                               unsigned n, uint64_t hash)
+{
+    if (!seen.valid || seen.size != n || seen.hash != hash) return false;
+    const int32_t age = int32_t(now - seen.ms);
+    return age >= 0 && age < 1000;
+}
+
+static int bb_voice_host_slot(unsigned sub)
+{
+    if (sub > 1u) return -1;
+    for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        const auto &c = bb_qmux.client[i];
+        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) continue;
+        const auto &b = bb_voice_bindings[i];
+        if (b.state != VoiceBindingState::Unbound && b.sub == sub &&
+            b.generation == bb_qmux.generation[i])
+            return (int)i;
+    }
+    const int fallback = bb_voice_host_primary[sub];
+    if (fallback >= 0 && fallback < (int)CBQ_MAX_CLIENTS) {
+        const auto &c = bb_qmux.client[fallback];
+        if (c.used && c.channel < CBQ_CHANNELS && c.service == 9u) return fallback;
+    }
+    return -1;
+}
+
+static void bb_voice_mirror_internal_2e(uint32_t node, uint32_t port, unsigned sub,
+                                        const uint8_t *p, unsigned n)
+{
+    if (sub > 1u || !p || n < CBQ_SDU_HDR || n > BB_FRAME_MAX - CBQ_HDR) return;
+    if (p[0] != CBQ_QMI_INDICATION || cbd_rd16(p + 3) != 0x2eu) return;
+    const uint32_t now = bb_now_ms();
+    const uint64_t hash = bb_voice_2e_hash(p, n);
+    if (bb_voice_2e_recent(bb_voice_direct_2e[sub], now, n, hash)) {
+        bb_voice_direct_2e[sub].valid = 0;
+        return;
+    }
+    const int slot = bb_voice_host_slot(sub);
+    if (slot < 0) {
+        static uint32_t nohost_logs;
+        if (nohost_logs++ < 8u)
+            printf("COACHZ voice: mirror 0x2e sub %u no host slot\n", sub);
+        return;
+    }
+    const auto &c = bb_qmux.client[slot];
+    if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) return;
+    cbq_frame_header(bb_out, n, 9u, c.cid);
+    memcpy(bb_out + CBQ_HDR, p, n);
+    const struct cbq_result hr = { CBQ_TO_HOST, CBQ_HDR + n, node, port,
+                                   CBQ_PORT_BASE + (uint32_t)slot, c.channel, 9u, c.cid };
+    bb_voice_status_reply(hr, node, port, bb_out + CBQ_HDR, n);
+    bb_push(c.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, CBQ_HDR + n);
+    bb_voice_internal_2e[sub] = { hash, now, (uint16_t)n, 1 };
+    static uint32_t mirror_logs;
+    if (mirror_logs++ < 32u)
+        printf("COACHZ voice: mirror 0x2e sub %u -> host slot %d cid %u len %u\n",
+               sub, slot, unsigned(c.cid), n);
+}
+
+static bool bb_voice_direct_2e_duplicate(const struct cbq_result &r,
+                                         const uint8_t *p, unsigned n)
+{
+    if (r.service != 9u || r.channel >= CBQ_CHANNELS || !p || n < CBQ_SDU_HDR ||
+        p[0] != CBQ_QMI_INDICATION || cbd_rd16(p + 3) != 0x2eu) return false;
+    const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    if (slot >= CBQ_MAX_CLIENTS) return false;
+    int sub = -1;
+    const auto &b = bb_voice_bindings[slot];
+    if (b.state != VoiceBindingState::Unbound && b.sub <= 1u) sub = b.sub;
+    else for (unsigned s = 0; s < 2; ++s)
+        if (bb_voice_host_primary[s] == (int)slot) { sub = (int)s; break; }
+    if (sub < 0) return false;
+    const uint32_t now = bb_now_ms();
+    const uint64_t hash = bb_voice_2e_hash(p, n);
+    if (bb_voice_2e_recent(bb_voice_internal_2e[sub], now, n, hash)) {
+        bb_voice_internal_2e[sub].valid = 0;
+        static uint32_t dedup_logs;
+        if (dedup_logs++ < 16u)
+            printf("COACHZ voice: direct 0x2e duplicate sub %u cid %u\n", unsigned(sub), unsigned(r.cid));
+        return true;
+    }
+    bb_voice_direct_2e[sub] = { hash, now, (uint16_t)n, 1 };
+    return false;
 }
