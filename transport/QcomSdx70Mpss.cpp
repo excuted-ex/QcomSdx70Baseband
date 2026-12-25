@@ -1140,15 +1140,21 @@ static void basebandQrtrSend(uint32_t local, uint32_t node, uint32_t port,
                    static_cast<const uint8_t *>(msg), len);
 }
 
-static void basebandQrtrDelClient(uint32_t local)
+static int basebandQrtrDelClient(uint32_t local)
 {
     uint8_t ctrl[20] = {};
     ctrl[0] = QCOM_QRTR_DEL_CLIENT;
     ctrl[4] = uint8_t(kLocalNode);
     ctrl[8] = uint8_t(local); ctrl[9] = uint8_t(local >> 8);
     ctrl[10] = uint8_t(local >> 16); ctrl[11] = uint8_t(local >> 24);
-    (void)qrtrEmit(QCOM_QRTR_DEL_CLIENT, QCOM_QRTR_PORT_CTRL,
-                   QCOM_QRTR_NODE_BROADCAST, QCOM_QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
+    const int rc = qrtrEmit(QCOM_QRTR_DEL_CLIENT, QCOM_QRTR_PORT_CTRL,
+                            QCOM_QRTR_NODE_BROADCAST, QCOM_QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
+    if (rc) {
+        static uint32_t fails;
+        if (fails++ < 16u)
+            printf("COACHZ qrtr: del_client port 0x%x failed rc=%d\n", local, rc);
+    }
+    return rc;
 }
 
 static bool smmuLockBridge(void *) { return gCfg.smmu.lock ? gCfg.smmu.lock(gCfg.smmu.context) : true; }

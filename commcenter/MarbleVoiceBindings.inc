@@ -131,6 +131,22 @@ static void bb_voice_bind_sent(const cbq_result &r, const uint8_t *original, con
     auto *binding = bb_voice_binding(r);
     if (!binding || !original || !wire || r.len < CBQ_SDU_HDR) return;
     const unsigned slot=r.local_port-CBQ_PORT_BASE;
+    if (cbd_rd16(original + 3)==0x44) {
+      static uint32_t bind_req_logs;
+      if (bind_req_logs++ < 40u) {
+        unsigned host = 0u, internal = 0u, pending = 0u;
+        for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+          const auto &c = bb_qmux.client[i];
+          if (c.service != 9u) continue;
+          if (c.used) { if (c.channel < CBQ_CHANNELS) ++host; else ++internal; }
+          if (c.release_pending) ++pending;
+        }
+        printf("COACHZ voice: bind req cid %u txn %u len %u sub %u tlvtype %u -> slot %u host %u internal %u pending_del %u\n",
+               unsigned(r.cid), unsigned(cbd_rd16(original + 1)), unsigned(r.len),
+               r.len >= 11 ? unsigned(original[10]) : 0xffu, r.len >= 8 ? unsigned(original[7]) : 0xffu,
+               slot, host, internal, pending);
+      }
+    }
     if (cbd_rd16(original + 3)!=0x44) {mvSent(slot,r,wire);return;}
     mvDrop(slot);
     if (native_xigua_voice2[0] && r.len == 11 && wire[0]==CBQ_QMI_REQUEST &&
@@ -163,6 +179,11 @@ static void bb_voice_status_reply(const cbq_result &r, uint32_t node, uint32_t p
     if (!mvCurrent(slot)) {mvDrop(slot);return;}
     const unsigned message = cbd_rd16(sdu + 3);
     if (sdu[0] == CBQ_QMI_RESPONSE && message == 0x44) {
+        static uint32_t bind_resp_logs;
+        const unsigned verr = cbd_sdu_ok(sdu, size) ? unsigned(cbd_error(sdu, size)) : 0xfffeu;
+        if (bind_resp_logs++ < 40u)
+            printf("COACHZ voice: bind resp cid %u txn %u err %u state %u\n",
+                   unsigned(r.cid), unsigned(cbd_rd16(sdu + 1)), verr, unsigned(binding->state));
         if (binding->state == VoiceBindingState::Pending && cbd_rd16(sdu + 1) == binding->transaction) {
             const auto *result=mwds_unique(sdu,size)?mwds_field(sdu,size,2,4):nullptr;
             const bool confirmed = int32_t(bb_now_ms() - binding->deadline_ms) < 0 && result && !cbd_rd32(result);

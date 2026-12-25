@@ -92,7 +92,7 @@ static void bb_pending_add(const bb_tx &entry){
   if(bb_tx_bytes>bb_tx_peak_bytes)bb_tx_peak_bytes=bb_tx_bytes;
 }
 static void (*bb_send)(uint32_t local_port, uint32_t node, uint32_t port, const void *message, uint32_t length);
-static void (*bb_del_client)(uint32_t local_port);
+static int (*bb_del_client)(uint32_t local_port);
 static int bb_published;
 static uint32_t bb_private_seen[64], bb_private_count, bb_ctl_logged;
 using MarbleOutputFrame = uint8_t[BB_FRAME_MAX];
@@ -128,7 +128,7 @@ static uint32_t bb_now_ms(void)
 
 extern "C" {
 int coachz_baseband_enabled(void);
-void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), void (*del_client)(uint32_t));
+void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t));
 void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uint32_t node, uint32_t port);
 void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
@@ -624,7 +624,45 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
   if (channel != CBH_QMUX1 && channel != CBH_QMUX2) return;   // counted above, nothing behind it yet
   const uint32_t qmux = channel == CBH_QMUX1 ? 0 : 1;
   bb_trace_frame("host", qmux + 1u, data, len);
+  unsigned ctl_msg = 0u, ctl_service = 0u;
+  if (len >= CBQ_HDR + CBQ_CTL_HDR && data[0] == 1u && data[4] == 0u) {
+    ctl_msg = cbq_rd16(data + 8);
+    if (ctl_msg == 0x22u) {
+      uint32_t tl = 0u;
+      const uint8_t *v = cbq_tlv(data + CBQ_HDR + 6, len - CBQ_HDR - 6, 0x01, &tl);
+      if (v && tl >= 1u) ctl_service = v[0];
+    }
+  }
+  uint32_t host_before = 0u;
+  if (ctl_msg == 0x27u) {
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i)
+      if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ++host_before;
+  }
   const struct cbq_result r = cbq_from_host(&bb_qmux, qmux, data, len, bb_out, BB_FRAME_MAX);
+  if (ctl_msg == 0x27u && r.kind == CBQ_TO_HOST) {
+    uint32_t host_after = 0u;
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i)
+      if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ++host_after;
+    printf("COACHZ baseband: CTL Sync ch %u freed %u -> %u host clients (dropped %u)\n",
+           channel, host_before, host_after, bb_qmux.dropped);
+  }
+  if (r.kind == CBQ_TO_HOST && r.service == 0u && ctl_service == 9u) {
+    static uint32_t voice_alloc_logs;
+    if (voice_alloc_logs++ < 48u) {
+      unsigned host = 0u, internal = 0u, pending = 0u;
+      for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        const cbq_client &c = bb_qmux.client[i];
+        if (c.service != 9u) continue;
+        if (c.used) { if (c.channel < CBQ_CHANNELS) ++host; else ++internal; }
+        if (c.release_pending) ++pending;
+      }
+      const uint32_t slot = (r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS)
+          ? r.local_port - CBQ_PORT_BASE : CBQ_MAX_CLIENTS;
+      const unsigned cid = slot < CBQ_MAX_CLIENTS ? bb_qmux.client[slot].cid : 0u;
+      printf("COACHZ voice: host alloc slot %u cid %u -> active host %u internal %u pending_del %u dropped %u\n",
+             slot, cid, host, internal, pending, bb_qmux.dropped);
+    }
+  }
   switch (r.kind) {
   case CBQ_TO_HOST:
     bb_push(channel, bb_out, r.len);
@@ -657,8 +695,16 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (n) bb_push(channel, bb_out, n);
     break;
   }
-  case CBQ_DROP:
+  case CBQ_DROP: {
+    static uint32_t host_drop_logs;
+    if (host_drop_logs++ < 24u)
+      printf("COACHZ drop host ch %u len %u b0 %02x b1 %02x b2 %02x b3 %02x svc %u cid %u lenfield %u dropped %u\n",
+             channel, len, len > 0 ? data[0] : 0u, len > 1 ? data[1] : 0u,
+             len > 2 ? data[2] : 0u, len > 3 ? data[3] : 0u,
+             len > 4 ? data[4] : 0u, len > 5 ? data[5] : 0u,
+             len >= 3 ? unsigned(cbq_rd16(data + 1)) : 0u, bb_qmux.dropped);
     break;
+  }
   }
 }
 
@@ -1567,7 +1613,7 @@ static Service *bb_publish(IOService *provider, uint32_t channel = ~0u)
 }
 
 // The modem's QRTR is up (GLINK started): publish the services ABM looks for. `send` and `del_client` run on the Wi-Fi thread only.
-extern "C" void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), void (*del_client)(uint32_t))
+extern "C" void coachz_baseband_configure(void (*send)(uint32_t, uint32_t, uint32_t, const void *, uint32_t), int (*del_client)(uint32_t))
 {
   if (!coachz_baseband_enabled() || bb_published) return;
   bb_init();
@@ -1653,9 +1699,27 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
   const auto *peer = target.used ? cbq_server_find(&bb_qmux,target.service) : nullptr;
   if (!peer || peer->port!=src_port || peer->node!=src_node || !body ||
       size<CBQ_SDU_HDR || cbq_rd16(static_cast<const uint8_t *>(body)+5)!=size-CBQ_SDU_HDR) {
+    static uint32_t modem_drop_logs;
+    if (modem_drop_logs++ < 24u)
+      printf("COACHZ drop modem dst 0x%x src %u:%u len %u used %u svc %u peer %u node %u:%u hdrlen %u dropped %u\n",
+             dst_port, src_node, src_port, size, target.used, target.service, peer ? 1u : 0u,
+             peer ? peer->node : 0u, peer ? peer->port : 0u,
+             (body && size >= 7) ? unsigned(cbq_rd16(static_cast<const uint8_t *>(body)+5)) : 0u,
+             bb_qmux.dropped);
     bb_qmux.dropped++; IOLockUnlock(bb_lock); return 1;
   }
   const struct cbq_result r = cbq_from_modem(&bb_qmux, dst_port, src_node, static_cast<const uint8_t *>(body), size, bb_out, BB_FRAME_MAX);
+  if (r.kind == CBQ_TO_HOST && r.service == 9u) {
+    static uint32_t voice_rx_logs;
+    const uint8_t *vsdu = static_cast<const uint8_t *>(body);
+    if (voice_rx_logs++ < 64u && size >= CBQ_SDU_HDR) {
+      const unsigned verr = vsdu[0] == CBQ_QMI_RESPONSE
+          ? (cbd_sdu_ok(vsdu, size) ? unsigned(cbd_error(vsdu, size)) : 0xfffeu) : 0u;
+      printf("COACHZ voice: rx ch %u cid %u type %u msg 0x%x txn %u err %u\n",
+             unsigned(r.channel), unsigned(r.cid), unsigned(vsdu[0]),
+             unsigned(cbd_rd16(vsdu + 3)), unsigned(cbd_rd16(vsdu + 1)), verr);
+    }
+  }
   if (r.kind == CBQ_TO_HOST && r.channel == CBQ_INTERNAL) {
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
     if (bb_uim_recovery_reply(r,src_node,src_port,static_cast<const uint8_t *>(body),size) ||
@@ -1710,12 +1774,12 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
   return 1;
 }
 
-// On the Wi-Fi thread: QMI requests for the modem, then DEL_CLIENT for released clients.
+// On the Wi-Fi thread: DEL_CLIENT for released clients before QMI requests for the modem.
 extern "C" void coachz_baseband_poll(void)
 {
   if (!bb_lock || !bb_send) return;
   bb_tx batch[16];
-  uint32_t n = 0, released[16], r = 0, port;
+  uint32_t n = 0, release_slots[CBQ_MAX_CLIENTS], r = 0, rdone = 0;
   IOLockLock(bb_lock);
   const unsigned reset_message=maPoll();
   if (bb_native_control.epoch) { marble_control_poll(); marbleNasPoll(); mcPoll(); mcReadPoll(); marble_data_poll(); marbleWdsPoll(); mtPoll(); }
@@ -1724,17 +1788,26 @@ extern "C" void coachz_baseband_poll(void)
   const unsigned boot_message=maBootEvent(bb_native_boot_event());
   IOService *reset_service=bb_baseband_service;
   bb_esim_step();
-  // Drain the old modem lifetimes before submitting replacement client DATA.
-  while (bb_del_client && r < 16 && (port = cbq_next_release(&bb_qmux))) released[r++] = port;
-  while (!r && bb_tx_count && n < 16) {
-    const bb_tx queued = bb_txq[bb_tx_head];
-    const uint32_t slot = queued.local_port - CBQ_PORT_BASE;
-    if (slot < bb_qmux.modem_slots && bb_qmux.client[slot].used &&
-        bb_qmux.generation[slot]==queued.generation) batch[n++] = queued;
-    else IOFreeData(queued.data, queued.len);
-    bb_tx_bytes-=queued.len;
-    bb_tx_head=(bb_tx_head+1)%XBB_TX_LIMIT;
-    bb_tx_count--;
+  // Drain the old modem lifetimes before submitting replacement client DATA. Collect
+  // every pending release (not just 16) and hold back new modem requests until they
+  // are all queued: a CTL Sync frees ~70 clients, and interleaving replacement Voice
+  // requests before their DEL_CLIENTs exhausts the modem Voice service client table
+  // (0x44 Bind Subscription returns CLIENT_IDS_EXHAUSTED or times out -> ATCS reset).
+  if (bb_del_client) {
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i)
+      if (bb_qmux.client[i].release_pending) release_slots[r++] = i;
+  }
+  if (r == 0) {
+    while (bb_tx_count && n < 16) {
+      const bb_tx queued = bb_txq[bb_tx_head];
+      const uint32_t slot = queued.local_port - CBQ_PORT_BASE;
+      if (slot < bb_qmux.modem_slots && bb_qmux.client[slot].used &&
+          bb_qmux.generation[slot]==queued.generation) batch[n++] = queued;
+      else IOFreeData(queued.data, queued.len);
+      bb_tx_bytes-=queued.len;
+      bb_tx_head=(bb_tx_head+1)%XBB_TX_LIMIT;
+      bb_tx_count--;
+    }
   }
   IOLockUnlock(bb_lock);
   if ((reset_message || boot_message) && reset_service) {
@@ -1746,7 +1819,19 @@ extern "C" void coachz_baseband_poll(void)
     }
     if (reset_message) native_xigua_abp[msg==kAbpResetDetected?8:12]=unsigned(result);
   }
-  for (uint32_t i=0; i<r; i++) bb_del_client(released[i]);
+  for (uint32_t i=0; i<r; ++i) {
+    if (bb_del_client(CBQ_PORT_BASE+release_slots[i]) != 0) break;
+    ++rdone;
+  }
+  if (rdone) {
+    IOLockLock(bb_lock);
+    for (uint32_t i=0; i<rdone; ++i) {
+      const uint32_t slot = release_slots[i];
+      if (slot < CBQ_MAX_CLIENTS && bb_qmux.client[slot].release_pending)
+        bb_qmux.client[slot].release_pending = 0;
+    }
+    IOLockUnlock(bb_lock);
+  }
   for (uint32_t i=0; i<n; i++) {
     bb_send(batch[i].local_port,batch[i].node,batch[i].port,batch[i].data,batch[i].len);
     IOFreeData(batch[i].data,batch[i].len);
