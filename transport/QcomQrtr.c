@@ -371,7 +371,8 @@ void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms)
    destination the sender addressed its packet to.
 
    peer_node and peer_port are where the packet came from; our_node and our_port are where it was addressed. */
-int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port)
+static int qrtr_resume_send_now(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port,
+                                uint32_t our_node, uint32_t our_port)
 {
     uint8_t body[QRTR_CTRL_LEN];
     memset(body, 0, sizeof body);
@@ -381,6 +382,71 @@ int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_
     const int result = qrtr_send_from(q, our_port, peer_node, peer_port, QRTR_TYPE_RESUME_TX, body, sizeof body);
     if (result == 0) q->resumes_sent++;
     return result;
+}
+
+int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port)
+{
+    const int result = qrtr_resume_send_now(q, peer_node, peer_port, our_node, our_port);
+    if (result == 0) return 0;
+    /* The peer only frees its TX flow when this packet reaches it. A busy GLINK (all remote intents
+       in flight, e.g. while DEL_CLIENTs drain) must not drop the only credit that unblocks the peer's
+       service, so keep one deferred RESUME_TX per destination and retry on the next worker turn. */
+    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
+        struct qrtr_pending_resume *p = &q->resume_pending[i];
+        if (p->used && p->peer_node == peer_node && p->peer_port == peer_port &&
+            p->our_node == our_node && p->our_port == our_port)
+            return result;
+    }
+    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
+        struct qrtr_pending_resume *p = &q->resume_pending[i];
+        if (p->used) continue;
+        p->used = 1;
+        p->peer_node = peer_node; p->peer_port = peer_port;
+        p->our_node = our_node; p->our_port = our_port;
+        q->resumes_deferred++;
+#ifdef KERNEL
+        if (q->resumes_deferred <= 8u || !(q->resumes_deferred & (q->resumes_deferred - 1u)))
+            printf("COACHZ qrtr: resume_tx deferred peer %u:%u local %u:%u (deferred %u)\n",
+                   peer_node, peer_port, our_node, our_port, q->resumes_deferred);
+#endif
+        return result;
+    }
+    q->resumes_dropped++;
+#ifdef KERNEL
+    if (q->resumes_dropped <= 4u || !(q->resumes_dropped & (q->resumes_dropped - 1u)))
+        printf("COACHZ qrtr: resume_tx table full peer %u:%u local %u:%u (dropped %u)\n",
+               peer_node, peer_port, our_node, our_port, q->resumes_dropped);
+#endif
+    return result;
+}
+
+int qrtr_flush_resume_tx(struct qrtr_state *q)
+{
+    if (!q) return 0;
+    int sent = 0;
+    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++) {
+        struct qrtr_pending_resume *p = &q->resume_pending[i];
+        if (!p->used) continue;
+        const int result = qrtr_resume_send_now(q, p->peer_node, p->peer_port, p->our_node, p->our_port);
+        if (result != 0) break; /* link still busy: worker retries */
+        p->used = 0;
+        sent++;
+#ifdef KERNEL
+        if (q->resumes_sent <= 8u || !(q->resumes_sent & (q->resumes_sent - 1u)))
+            printf("COACHZ qrtr: resume_tx retry sent peer %u:%u local %u:%u\n",
+                   p->peer_node, p->peer_port, p->our_node, p->our_port);
+#endif
+    }
+    return sent;
+}
+
+uint32_t qrtr_resume_pending(const struct qrtr_state *q)
+{
+    uint32_t count = 0;
+    if (!q) return 0;
+    for (uint32_t i = 0; i < QRTR_MAX_PENDING_RESUMES; i++)
+        if (q->resume_pending[i].used) count++;
+    return count;
 }
 
 int qrtr_flush_hello_reply(struct qrtr_state *q)

@@ -3356,6 +3356,7 @@ static void mpssWorkerMain(void *, wait_result_t)
             native_sdx70_boot_stats[15] = gBasebandConfigured ? 1 : 0;
         }
         flushTxQueue();
+        if (glinkUp) (void)qrtr_flush_resume_tx(&gQrtr);
         pollIpaInitRetry();
         maybePublishWanRules();
         notifyWanRules();
@@ -3398,7 +3399,8 @@ static void mpssWorkerMain(void *, wait_result_t)
         flushTxQueue();
 
         const bool mpssFatal = !qcom_sdx70_tx_can_accept(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE));
-        const uint32_t txPending = __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE);
+        const uint32_t txPending = __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) +
+                                   (qrtr_resume_pending(&gQrtr) ? 1u : 0u);
         const bool ipaBootPending =
             !mpssFatal &&
             native_ipa_complete[0] != 0 &&

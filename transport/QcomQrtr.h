@@ -87,6 +87,7 @@ enum {
    RMTFS requests of 2026-11-22 came from seven ports. The table is therefore larger than the number of ports
    the modem was seen to use, and a slot whose credit is all back is reused rather than the packet refused. */
 #define QRTR_MAX_FLOWS 48u
+#define QRTR_MAX_PENDING_RESUMES 16u
 
 #define QRTR_MAX_SERVERS 128u
 /* The largest packet the layer assembles: the header plus a QMI SDU. */
@@ -181,6 +182,15 @@ struct qrtr_state {
     } flow[QRTR_MAX_FLOWS];
     uint32_t resumes_sent, resumes_received;
     uint32_t flow_stalls;
+    /* RESUME_TX packets the link refused (no GLINK intent / busy): the peer's own send credit for
+       the matching destination stays open only when it receives one. Retry on the next worker turn
+       instead of dropping the credit, which would block the peer's service. One per destination is
+       enough: a single RESUME_TX resets that flow's whole pending count. */
+    struct qrtr_pending_resume {
+        uint32_t peer_node, peer_port, our_node, our_port;
+        uint8_t used;
+    } resume_pending[QRTR_MAX_PENDING_RESUMES];
+    uint32_t resumes_deferred, resumes_dropped;
     /* Counters for the log. */
     uint32_t tx, rx, dropped, malformed, hello_dropped;
     char last_error[96];
@@ -241,6 +251,10 @@ int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port);
    other destination behind it. */
 void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms);
 int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port);
+/* Retries RESUME_TX packets whose first send was refused while the link was busy. Call every worker
+   turn while the link is up. Returns the number of deferred RESUME_TX packets that went out. */
+int qrtr_flush_resume_tx(struct qrtr_state *q);
+uint32_t qrtr_resume_pending(const struct qrtr_state *q);
 /* Hands one received QRTR packet (header and payload) to the protocol layer. */
 void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length);
 /* The service the modem announced with the lowest instance, or 0. */
