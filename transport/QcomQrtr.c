@@ -293,6 +293,7 @@ static struct qrtr_flow *flow_find(struct qrtr_state *q, uint32_t node, uint32_t
     free_slot->node = node;
     free_slot->port = port;
     free_slot->pending = 0;
+    free_slot->blocked_since_ms = 0;
     return free_slot;
 }
 
@@ -313,13 +314,50 @@ int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port)
 #ifdef KERNEL
     const uint32_t before = f ? f->pending : 0u;
 #endif
-    if (f) f->pending = 0;
+    if (f) {
+        f->pending = 0;
+        f->blocked_since_ms = 0;
+    }
     q->resumes_received++;
 #ifdef KERNEL
     printf("COACHZ qrtr: resume node %u port %u matched %u pending before %u\n", node, port, f ? 1u : 0u, before);
     qrtr_confirm_note("resume_rx", node, port, before, 0u, f ? 1u : 0u);
 #endif
     return 1;
+}
+
+/* A destination that reached the high watermark and never got a RESUME_TX is stuck: the peer's port
+   either stopped reading its socket or the confirm packet was lost. Linux blocks the sending socket until
+   the peer resumes; here every destination shares one worker queue, so one stuck port would stop all
+   cellular traffic. Give the peer another chance every stall_ms by clearing the credit. */
+void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms)
+{
+    if (!q || !stall_ms) return;
+    for (uint32_t i = 0; i < QRTR_MAX_FLOWS; i++) {
+        struct qrtr_flow *f = &q->flow[i];
+        if (!f->used) continue;
+        if (f->pending < QRTR_TX_FLOW_HIGH) {
+            f->blocked_since_ms = 0;
+            continue;
+        }
+        if (!f->blocked_since_ms) {
+            f->blocked_since_ms = now_ms ? now_ms : 1u;
+            continue;
+        }
+        if (now_ms >= f->blocked_since_ms && now_ms - f->blocked_since_ms >= stall_ms) {
+#ifdef KERNEL
+            const uint32_t was = f->pending;
+            const uint64_t waited = now_ms - f->blocked_since_ms;
+#endif
+            f->pending = 0;
+            f->blocked_since_ms = 0;
+            q->flow_stalls++;
+#ifdef KERNEL
+            printf("COACHZ qrtr: flow stall node %u port %u pending %u waited %llums -> reset (stalls %u)\n",
+                   f->node, f->port, was, (unsigned long long)waited, q->flow_stalls);
+#endif
+        }
+    }
 }
 
 /* Our credit is back: the peer asked for a RESUME_TX, so we tell it we may receive again.
@@ -405,11 +443,14 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
             /* The peer is full. The packet waits for the RESUME_TX that frees the credit. */
             q->dropped++;
             qrtr_send_why(q, "credit high", dst_node, dst_port, flow->pending);
-            return -1;
+            return QRTR_SEND_BLOCKED;
         }
         flow->pending++;
-        confirm_rx = flow->pending == QRTR_TX_FLOW_LOW;
-        if (confirm_rx) qrtr_confirm_note("confirm_set", dst_node, dst_port, flow->pending, src_port, 0u);
+        /* Set the flag on every packet from the low watermark up, not only on the exact crossing: if the
+           one flagged packet is dropped by the peer, the next packets ask for RESUME_TX again. */
+        confirm_rx = flow->pending >= QRTR_TX_FLOW_LOW;
+        if (confirm_rx && (flow->pending == QRTR_TX_FLOW_LOW || flow->pending == QRTR_TX_FLOW_HIGH))
+            qrtr_confirm_note("confirm_set", dst_node, dst_port, flow->pending, src_port, 0u);
     }
     wr32(p + 16, confirm_rx);
     wr32(p + 20, length);
@@ -432,10 +473,15 @@ int qrtr_send_from(struct qrtr_state *q, uint32_t src_port, uint32_t dst_node, u
     }
     const int result = q->send(q->context, src_port, dst_node, dst_port, p, QRTR_HDR_LEN + padded);
     /* A held packet is retried in the adapter and reports itself there: only the send that returns 0 is a send. */
-    if (confirm_rx && result == 0) qrtr_confirm_note("confirm_sent", dst_node, dst_port, flow ? flow->pending : 0u, src_port, 0u);
+    if (confirm_rx && result == 0 && flow &&
+        (flow->pending == QRTR_TX_FLOW_LOW || flow->pending == QRTR_TX_FLOW_HIGH))
+        qrtr_confirm_note("confirm_sent", dst_node, dst_port, flow->pending, src_port, 0u);
     if (result) {
         /* The packet did not go out, so it does not count against the peer's credit: the peer never saw it. */
-        if (flow && flow->pending) flow->pending--;
+        if (flow && flow->pending) {
+            flow->pending--;
+            if (flow->pending < QRTR_TX_FLOW_HIGH) flow->blocked_since_ms = 0;
+        }
         return result;
     }
     q->tx++;

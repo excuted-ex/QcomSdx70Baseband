@@ -371,11 +371,15 @@ static RadioPeer onlinePeer;
 /* Bounded 64-slot TX queue for GLINK IPCRTR */
 struct TxEntry {
     uint32_t type, local, node, port, len;
+    uint64_t enq_ms;     /* when the entry was queued, to age out a destination whose flow is dead */
     uint8_t data[QCOM_SDX70_IPCRTR_INTENT_SIZE];
 };
 static TxEntry *gTxQueue;
 static TxEntry gTxScratch; /* Avoid ~17.4 KiB stack frame when flushTxQueue inlines into mpssWorkerMain. */
 static uint32_t gTxHead, gTxCount;
+static uint32_t gTxStaleDrops, gTxBlockLogs;
+static uint32_t gTxBlockPort, gTxBlockLocal;
+static uint64_t gTxBlockAtMs;
 
 static uint32_t drainTxQueue()
 {
@@ -1126,6 +1130,7 @@ static int qrtrEmit(uint32_t type, uint32_t local, uint32_t node, uint32_t port,
     }
     TxEntry &e = gTxQueue[(gTxHead + gTxCount) % QCOM_SDX70_TX_QUEUE_SLOTS];
     e.type = type; e.local = local; e.node = node; e.port = port; e.len = len;
+    e.enq_ms = mft_ms64();
     if (len && body) memcpy(e.data, body, len);
     __atomic_store_n(&gTxCount, gTxCount + 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gTxLock);
@@ -1136,8 +1141,14 @@ static int qrtrEmit(uint32_t type, uint32_t local, uint32_t node, uint32_t port,
 static void basebandQrtrSend(uint32_t local, uint32_t node, uint32_t port,
                              const void *msg, uint32_t len)
 {
-    (void)qrtrEmit(QCOM_QRTR_DATA, local, node, port,
-                   static_cast<const uint8_t *>(msg), len);
+    const int rc = qrtrEmit(QCOM_QRTR_DATA, local, node, port,
+                            static_cast<const uint8_t *>(msg), len);
+    if (rc) {
+        static uint32_t fails;
+        if (fails++ < 32u)
+            printf("COACHZ qrtr: host send local 0x%x node %u port %u len %u refused rc=%d (fails %u)\n",
+                   local, node, port, len, rc, fails);
+    }
 }
 
 static int basebandQrtrDelClient(uint32_t local)
@@ -2794,6 +2805,26 @@ static void ipaInitReply(uint32_t src_node, uint32_t src_port, const uint8_t *bo
 
 static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
 {
+    /* Map every modem QRTR service to its current port: the port numbers are allocated per modem boot
+       and the flow-control logs name only the port. */
+    {
+        struct SeenServer { uint32_t svc, inst, node, port; };
+        static SeenServer seen[128];
+        static unsigned seenCount, loggedCount;
+        bool known = false;
+        for (unsigned i = 0; i < seenCount; ++i)
+            if (seen[i].svc == svc && seen[i].inst == inst && seen[i].node == node && seen[i].port == port) {
+                known = true;
+                break;
+            }
+        if (!known) {
+            if (seenCount < 128u) seen[seenCount++] = { svc, inst, node, port };
+            if (loggedCount < 160u) {
+                loggedCount++;
+                IOLog("[sdx70] QRTR server svc=0x%x inst=0x%x node=%u port=%u\n", svc, inst, node, port);
+            }
+        }
+    }
     if (gRemoteNode == QCOM_QRTR_NODE_BROADCAST &&
         node != QCOM_QRTR_NODE_BROADCAST && node != kLocalNode)
         gRemoteNode = node;
@@ -2844,6 +2875,11 @@ static void onQrtrServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uin
 
 static void onQrtrDelServer(void *, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
 {
+    {
+        static unsigned delLogs;
+        if (delLogs++ < 64u)
+            IOLog("[sdx70] QRTR del_server svc=0x%x inst=0x%x node=%u port=%u\n", svc, inst, node, port);
+    }
     for (unsigned i = 0; i < 4u; ++i) {
         if (svc == marble_radio_queries[i].service &&
             radioPeers[i].node == node && radioPeers[i].port == port)
@@ -3067,6 +3103,13 @@ static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t 
     qrtr_receive(&gQrtr, data, len);
 }
 
+/* One destination at its credit high watermark must not block the shared TX queue: it is skipped and
+   rotated behind the other destinations, and its stale entries are dropped. If its RESUME_TX never comes
+   (the peer's port stopped reading), qrtr_flow_tick releases the credit so a later packet asks again. */
+#define QRTR_FLOW_STALL_MS 2000ull
+#define TX_ENTRY_STALE_MS  3000ull
+#define TX_FLUSH_SCAN_MAX  16u
+
 static void flushTxQueue()
 {
     if (!gTxQueue || !gTxLock) return;
@@ -3076,19 +3119,65 @@ static void flushTxQueue()
         (void)drainTxQueue();
         return;
     }
-    while (gTxQueue && gTxLock) {
+    const uint64_t now = mft_ms64();
+    qrtr_flow_tick(&gQrtr, now, QRTR_FLOW_STALL_MS);
+    IOLockLock(gTxLock);
+    uint32_t scanned = gTxCount < TX_FLUSH_SCAN_MAX ? gTxCount : TX_FLUSH_SCAN_MAX;
+    IOLockUnlock(gTxLock);
+    while (scanned-- && gTxQueue && gTxLock) {
         IOLockLock(gTxLock);
         if (!gTxCount) { IOLockUnlock(gTxLock); break; }
         gTxScratch = gTxQueue[gTxHead];
         IOLockUnlock(gTxLock);
-        int rc = (gTxScratch.type == QCOM_QRTR_DATA)
-            ? qrtr_send_data(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.data, gTxScratch.len)
-            : qrtr_send_from(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.type, gTxScratch.data, gTxScratch.len);
-        if (rc != 0) break;
-        IOLockLock(gTxLock);
-        gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
-        __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
-        IOLockUnlock(gTxLock);
+        int rc;
+        if (gTxScratch.type == QCOM_QRTR_DATA) {
+            const uint32_t pending = qrtr_flow_pending(&gQrtr, gTxScratch.node, gTxScratch.port);
+            if (pending != 0xffffffffu && pending >= QRTR_TX_FLOW_HIGH)
+                rc = QRTR_SEND_BLOCKED;
+            else
+                rc = qrtr_send_data(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.data, gTxScratch.len);
+        } else {
+            rc = qrtr_send_from(&gQrtr, gTxScratch.local, gTxScratch.node, gTxScratch.port, gTxScratch.type, gTxScratch.data, gTxScratch.len);
+        }
+        if (rc == 0) {
+            IOLockLock(gTxLock);
+            gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
+            __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
+            IOLockUnlock(gTxLock);
+            continue;
+        }
+        if (rc == QRTR_SEND_BLOCKED) {
+            const uint64_t age = (gTxScratch.enq_ms && now >= gTxScratch.enq_ms) ? now - gTxScratch.enq_ms : 0ull;
+            if (age >= TX_ENTRY_STALE_MS) {
+                IOLockLock(gTxLock);
+                gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
+                __atomic_store_n(&gTxCount, gTxCount - 1u, __ATOMIC_RELEASE);
+                IOLockUnlock(gTxLock);
+                gTxStaleDrops++;
+                continue;
+            }
+            const unsigned qmiMsg = gTxScratch.len >= 5u
+                ? ((unsigned)gTxScratch.data[3] | ((unsigned)gTxScratch.data[4] << 8)) : 0u;
+            if (gTxBlockLogs < 64u && (gTxBlockPort != gTxScratch.port || gTxBlockLocal != gTxScratch.local || now - gTxBlockAtMs >= 2000ull)) {
+                gTxBlockPort = gTxScratch.port; gTxBlockLocal = gTxScratch.local; gTxBlockAtMs = now;
+                gTxBlockLogs++;
+                IOLog("COACHZ qrtr: tx blocked local 0x%x node %u port %u age %llums len %u qmi 0x%x (stale drops %u)\n",
+                      gTxScratch.local, gTxScratch.node, gTxScratch.port, (unsigned long long)age,
+                      gTxScratch.len, qmiMsg, gTxStaleDrops);
+            }
+            IOLockLock(gTxLock);
+            const uint32_t count = gTxCount;
+            if (count > 1u) {
+                const uint32_t tail = (gTxHead + count) % QCOM_SDX70_TX_QUEUE_SLOTS;
+                gTxQueue[tail] = gTxScratch;
+                gTxHead = (gTxHead + 1u) % QCOM_SDX70_TX_QUEUE_SLOTS;
+            }
+            IOLockUnlock(gTxLock);
+            if (count <= 1u) break;
+            continue;
+        }
+        /* Link busy / not ready: keep the entry at the head and retry on the next loop. */
+        break;
     }
 }
 
@@ -3275,7 +3364,7 @@ static void mpssWorkerMain(void *, wait_result_t)
         const uint64_t wanProgressBefore =
             baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
         mwPoll();
-        if (gBasebandConfigured && !__atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE)) coachz_baseband_poll();
+        if (gBasebandConfigured && __atomic_load_n(&gTxCount, __ATOMIC_ACQUIRE) < 24u) coachz_baseband_poll();
         const uint64_t wanProgressAfter =
             baseband.tx.produced + baseband.tx.reclaimed + baseband.rx.reclaimed;
 

@@ -75,6 +75,11 @@ enum {
 #define QRTR_TX_FLOW_LOW 5u
 #define QRTR_TX_FLOW_HIGH 10u
 
+/* Returned by qrtr_send_from/qrtr_send_data when the destination's flow is at its high watermark. The
+   packet was not sent and nothing was counted; the caller can keep it queued for this destination while
+   still sending packets to other destinations. Other failures return -1. */
+#define QRTR_SEND_BLOCKED (-2)
+
 /* How many destinations are tracked separately. Upstream keys the flow on the destination's node and port
    (Linux net/qrtr/af_qrtr.c, qrtr_tx_wait: `key = dest_node << 32 | dest_port`).
 
@@ -170,8 +175,12 @@ struct qrtr_state {
         uint32_t node, port;
         uint32_t pending;   /* the DATA packets the peer has not credited yet */
         uint8_t used;
+        /* When pending first reached the high watermark (0 otherwise). qrtr_flow_tick uses it to reset a
+           destination whose RESUME_TX never arrives, so a dead peer port cannot hold its flow forever. */
+        uint64_t blocked_since_ms;
     } flow[QRTR_MAX_FLOWS];
     uint32_t resumes_sent, resumes_received;
+    uint32_t flow_stalls;
     /* Counters for the log. */
     uint32_t tx, rx, dropped, malformed, hello_dropped;
     char last_error[96];
@@ -226,6 +235,11 @@ int qrtr_flush_hello_reply(struct qrtr_state *q);
    carries the confirm_rx flag. */
 uint32_t qrtr_flow_pending(const struct qrtr_state *q, uint32_t node, uint32_t port);
 int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port);
+/* Clears the credit of any destination stuck at the high watermark for stall_ms without a RESUME_TX.
+   The next packet to that destination carries confirm_rx again, so the peer is asked once more. A port
+   whose service never reads then stays bounded to one short burst per stall_ms instead of blocking every
+   other destination behind it. */
+void qrtr_flow_tick(struct qrtr_state *q, uint64_t now_ms, uint64_t stall_ms);
 int qrtr_send_resume_tx(struct qrtr_state *q, uint32_t peer_node, uint32_t peer_port, uint32_t our_node, uint32_t our_port);
 /* Hands one received QRTR packet (header and payload) to the protocol layer. */
 void qrtr_receive(struct qrtr_state *q, const void *data, uint32_t length);
