@@ -43,6 +43,8 @@ static void mvMerge() {
         xigua_voice_calls_reset(mvHostTable);
 }
 static void mvWithdrawLine(unsigned);
+static void mvSent(unsigned slot, const cbq_result &r, const uint8_t *p);
+static void mvResponse(unsigned slot, const uint8_t *p, unsigned n);
 extern "C" { extern volatile uint64_t native_xigua_socket_cookie[2]; }
 extern "C" { volatile uint32_t native_xigua_voice_routes[2][4]; }
 static void mvClearSource(unsigned slot) {
@@ -233,6 +235,11 @@ static bool bb_voice_alias_route(const struct cbq_result &r, const uint8_t *sdu,
         ++bb_voice_alias_stats[3];
         return true;
     }
+    /* The modem sees this request on the primary client, so drive the native
+       call lease (local ringback, early media, duplex call grant, call end)
+       as that client too. Both MO Dial Call and MT Answer Call take this
+       path when CommCenter uses an aliased host client for the operation. */
+    mvSent(primary, r, copy);
     IOFreeData(copy, len);
     slot_entry->used = 1;
     slot_entry->primary_slot = uint8_t(primary);
@@ -272,6 +279,11 @@ static bool bb_voice_alias_reply(uint32_t dst_port, uint32_t src_node, uint32_t 
         if (int32_t(now - e.deadline_ms) >= 0) { e.used = 0; continue; }
         if (e.primary_slot != primary || e.alias_txn != txn || e.msg != msg) continue;
         e.used = 0;
+        /* The modem answered the request as sent on the primary client. Feed
+           the same response to the native call lease before translating the
+           transaction/port back to the aliased host client. */
+        if (sdu[0] == CBQ_QMI_RESPONSE)
+            mvResponse(primary, sdu, size);
         const unsigned alias = e.alias_slot;
         if (alias >= CBQ_MAX_CLIENTS || !bb_voice_alias_slot_current(alias) ||
             bb_voice_alias_gen[alias] != e.alias_gen) {
