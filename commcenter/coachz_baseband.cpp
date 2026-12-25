@@ -442,33 +442,41 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
     }
     return;
   }
-  /* The modem QMI Voice service accepts four bound clients (2 internal
-     MTCalls + 2 host). Forwarding the third host Bind Subscription makes the
-     modem return CLIENT_IDS_EXHAUSTED and then stop servicing its QRTR port
-     (port 65 flow stall -> ATCS_TIMEOUT -> hard reset). Keep one live host
-     binding per subscription; reject further binds locally with the same QMI
-     error so CommCenter gets an immediate answer instead of timing out. */
+  /* The modem QMI Voice service binds one host client per subscription (its
+     two other bound slots are internal MTCalls). CommCenter opens several host
+     Voice clients per subscription: the first binds on the modem and later
+     ones are aliased to it locally (success Bind response, transaction
+     remapping through the primary client), so MO Dial Call from the aliased
+     client no longer reaches the modem unbound and fails with
+     QMI_ERR_NO_SUBSCRIPTION (0x5f). */
   if (native_xigua_voice2[0] && r.service == 9u && r.channel < CBQ_CHANNELS &&
-      sdu && r.len == 11u && sdu[0] == CBQ_QMI_REQUEST &&
-      cbd_rd16(sdu + 3) == 0x44u && sdu[7] == 1u && cbd_rd16(sdu + 8) == 1u && sdu[10] <= 1u) {
+      sdu && r.len >= CBQ_SDU_HDR && sdu[0] == CBQ_QMI_REQUEST) {
     const uint32_t slot = r.local_port - CBQ_PORT_BASE;
-    const unsigned sub = sdu[10];
-    bool taken = false;
-    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
-      if (i == slot) continue;
-      const auto &c = bb_qmux.client[i];
-      if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) continue;
-      const auto &b = bb_voice_bindings[i];
-      if (b.state != VoiceBindingState::Unbound && b.sub == sub && mvCurrent(i)) { taken = true; break; }
-    }
-    if (taken) {
-      static uint32_t guard_logs;
-      if (guard_logs++ < 48u)
-        printf("COACHZ voice: bind guard cid %u sub %u -> local QMI_ERR_CLIENT_IDS_EXHAUSTED (slot cap)\n",
-               unsigned(r.cid), sub);
-      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, CBQ_ERR_CLIENT_IDS_EXHAUSTED,
-                                            nullptr, 0, bb_out, BB_FRAME_MAX);
-      if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+    if (r.len == 11u && sdu[7] == 1u && cbd_rd16(sdu + 8) == 1u &&
+        cbd_rd16(sdu + 3) == 0x44u && sdu[10] <= 1u) {
+      const unsigned sub = sdu[10];
+      bool taken = false;
+      unsigned primary = CBQ_MAX_CLIENTS;
+      for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        if (i == slot) continue;
+        const auto &c = bb_qmux.client[i];
+        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) continue;
+        const auto &b = bb_voice_bindings[i];
+        if (b.state != VoiceBindingState::Unbound && b.sub == sub && mvCurrent(i)) {
+          taken = true; primary = i; break;
+        }
+      }
+      if (taken && bb_voice_alias_bind(slot, sub)) {
+        static uint32_t guard_logs;
+        if (guard_logs++ < 48u)
+          printf("COACHZ voice: bind alias cid %u sub %u -> primary slot %u cid %u (local success)\n",
+                 unsigned(r.cid), sub, primary, unsigned(bb_qmux.client[primary].cid));
+        const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, BB_FRAME_MAX);
+        if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+        return;
+      }
+      bb_voice_alias_unbind(slot);
+    } else if (bb_voice_alias_route(r, sdu, r.len)) {
       return;
     }
   }
@@ -1743,7 +1751,10 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
              bb_qmux.dropped);
     bb_qmux.dropped++; IOLockUnlock(bb_lock); return 1;
   }
-  const struct cbq_result r = cbq_from_modem(&bb_qmux, dst_port, src_node, static_cast<const uint8_t *>(body), size, bb_out, BB_FRAME_MAX);
+  struct cbq_result r;
+  const uint8_t *raw = static_cast<const uint8_t *>(body);
+  if (!bb_voice_alias_reply(dst_port, src_node, src_port, raw, size, &r, bb_out, BB_FRAME_MAX))
+    r = cbq_from_modem(&bb_qmux, dst_port, src_node, raw, size, bb_out, BB_FRAME_MAX);
   if (r.kind == CBQ_TO_HOST && r.service == 9u) {
     static uint32_t voice_rx_logs;
     const uint8_t *vsdu = static_cast<const uint8_t *>(body);

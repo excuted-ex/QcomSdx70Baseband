@@ -105,6 +105,197 @@ static bool mvCurrent(unsigned slot) {
     }
     return true;
 }
+
+/* The modem QMI Voice service accepts one bound host client per subscription
+ * (two host clients in total alongside its two internal MTCalls). CommCenter
+ * opens several host Voice clients per subscription and uses different ones
+ * for indications/answer and for MO Dial Call. Bind the first host client per
+ * subscription on the modem as the primary, then alias later host clients of
+ * the same subscription to that primary port: their Bind Subscription is
+ * answered locally with success, their QMI requests are relabelled to a free
+ * transaction id on the primary port, and modem responses are mapped back to
+ * the calling host client with its original transaction id. Without this an
+ * unbound MO client sends Dial Call directly and the modem rejects it with
+ * QMI_ERR_NO_SUBSCRIPTION (0x5f). */
+#define BB_VOICE_ALIAS_TXNS 64u
+struct VoiceAliasTxn {
+    uint8_t used, primary_slot, alias_slot, pad0;
+    uint32_t alias_gen;
+    uint16_t alias_txn, host_txn, msg, pad1;
+    uint32_t node, port, deadline_ms;
+};
+static VoiceAliasTxn bb_voice_alias_txns[BB_VOICE_ALIAS_TXNS];
+static uint32_t bb_voice_alias_seq[CBQ_MAX_CLIENTS];
+static uint8_t bb_voice_alias_sub[CBQ_MAX_CLIENTS];     /* subscription + 1, 0 = none */
+static uint32_t bb_voice_alias_gen[CBQ_MAX_CLIENTS];
+static uint32_t bb_voice_alias_stats[8];                 /* 0 bind, 1 route, 2 reply, 3 drop, 4 stale */
+
+static void bb_voice_alias_reset_slot(unsigned slot)
+{
+    if (slot >= CBQ_MAX_CLIENTS) return;
+    bb_voice_alias_sub[slot] = 0;
+    bb_voice_alias_gen[slot] = 0;
+}
+static bool bb_voice_alias_slot_current(unsigned slot)
+{
+    if (slot >= CBQ_MAX_CLIENTS || !bb_voice_alias_sub[slot]) return false;
+    const auto &c = bb_qmux.client[slot];
+    if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u ||
+        bb_voice_alias_gen[slot] != bb_qmux.generation[slot]) {
+        bb_voice_alias_reset_slot(slot);
+        return false;
+    }
+    return true;
+}
+static unsigned bb_voice_alias_find_primary(unsigned slot, unsigned sub)
+{
+    unsigned pending = CBQ_MAX_CLIENTS;
+    for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+        if (i == slot) continue;
+        const auto &c = bb_qmux.client[i];
+        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) continue;
+        const auto &b = bb_voice_bindings[i];
+        if (b.state == VoiceBindingState::Unbound || b.sub != sub ||
+            b.generation != bb_qmux.generation[i]) continue;
+        if (!mvCurrent(i)) continue;
+        if (b.state == VoiceBindingState::Confirmed) return i;
+        if (pending == CBQ_MAX_CLIENTS) pending = i;
+    }
+    return pending;
+}
+static bool bb_voice_alias_bind(unsigned slot, unsigned sub)
+{
+    if (slot >= CBQ_MAX_CLIENTS || sub > 1u) return false;
+    const auto &c = bb_qmux.client[slot];
+    if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) return false;
+    if (bb_voice_bindings[slot].state != VoiceBindingState::Unbound) mvDrop(slot);
+    bb_voice_alias_sub[slot] = uint8_t(sub + 1u);
+    bb_voice_alias_gen[slot] = bb_qmux.generation[slot];
+    ++bb_voice_alias_stats[0];
+    return true;
+}
+static bool bb_voice_alias_unbind(unsigned slot)
+{
+    if (slot >= CBQ_MAX_CLIENTS) return false;
+    const bool had = bb_voice_alias_sub[slot] != 0;
+    bb_voice_alias_reset_slot(slot);
+    return had;
+}
+static void bb_voice_alias_reset_all(void)
+{
+    memset(bb_voice_alias_sub, 0, sizeof bb_voice_alias_sub);
+    memset(bb_voice_alias_gen, 0, sizeof bb_voice_alias_gen);
+    memset(bb_voice_alias_txns, 0, sizeof bb_voice_alias_txns);
+}
+static bool bb_voice_alias_route(const struct cbq_result &r, const uint8_t *sdu, uint32_t len)
+{
+    if (!native_xigua_voice2[0] || r.service != 9u || r.channel >= CBQ_CHANNELS ||
+        !sdu || len < CBQ_SDU_HDR || sdu[0] != CBQ_QMI_REQUEST) return false;
+    const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    if (!bb_voice_alias_slot_current(slot)) return false;
+    const unsigned sub = bb_voice_alias_sub[slot] - 1u;
+    const unsigned primary = bb_voice_alias_find_primary(slot, sub);
+    if (primary == CBQ_MAX_CLIENTS) { ++bb_voice_alias_stats[3]; return false; }
+    const uint32_t now = bb_now_ms();
+    for (unsigned i = 0; i < BB_VOICE_ALIAS_TXNS; ++i) {
+        auto &e = bb_voice_alias_txns[i];
+        if (e.used && int32_t(now - e.deadline_ms) >= 0) e.used = 0;
+    }
+    VoiceAliasTxn *slot_entry = nullptr;
+    for (unsigned i = 0; i < BB_VOICE_ALIAS_TXNS; ++i)
+        if (!bb_voice_alias_txns[i].used) { slot_entry = &bb_voice_alias_txns[i]; break; }
+    if (!slot_entry) { ++bb_voice_alias_stats[3]; return true; }
+    uint16_t alias_txn = 0;
+    bool found = false;
+    for (unsigned tries = 0; tries < 0x4000u; ++tries) {
+        const uint16_t cand = uint16_t(0xc000u + ((bb_voice_alias_seq[primary] + tries) & 0x3fffu));
+        bool busy = false;
+        for (unsigned i = 0; i < BB_VOICE_ALIAS_TXNS; ++i) {
+            const auto &e = bb_voice_alias_txns[i];
+            if (e.used && e.primary_slot == primary && e.alias_txn == cand) { busy = true; break; }
+        }
+        if (!busy) {
+            alias_txn = cand;
+            bb_voice_alias_seq[primary] = ((uint32_t)(cand - 0xc000u) + 1u) & 0x3fffu;
+            found = true;
+            break;
+        }
+    }
+    if (!found) { ++bb_voice_alias_stats[3]; return true; }
+    uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
+    if (!copy) { ++bb_voice_alias_stats[3]; return true; }
+    memcpy(copy, sdu, len);
+    cbq_wr16(copy + 1, alias_txn);
+    const uint16_t host_txn = cbq_rd16(sdu + 1);
+    const uint16_t msg = cbq_rd16(sdu + 3);
+    if (!bb_queue_tx(CBQ_PORT_BASE + primary, r.node, r.port, copy, len)) {
+        IOFreeData(copy, len);
+        ++bb_voice_alias_stats[3];
+        return true;
+    }
+    IOFreeData(copy, len);
+    slot_entry->used = 1;
+    slot_entry->primary_slot = uint8_t(primary);
+    slot_entry->alias_slot = uint8_t(slot);
+    slot_entry->pad0 = 0;
+    slot_entry->alias_gen = bb_voice_alias_gen[slot];
+    slot_entry->alias_txn = alias_txn;
+    slot_entry->host_txn = host_txn;
+    slot_entry->msg = msg;
+    slot_entry->pad1 = 0;
+    slot_entry->node = r.node;
+    slot_entry->port = r.port;
+    slot_entry->deadline_ms = now + 10000u;
+    ++bb_voice_alias_stats[1];
+    static uint32_t route_logs;
+    if (route_logs++ < 48u)
+        printf("COACHZ voice: alias route cid %u sub %u -> primary slot %u cid %u msg 0x%x txn %u->%u\n",
+               unsigned(r.cid), sub, primary, unsigned(bb_qmux.client[primary].cid),
+               unsigned(msg), unsigned(host_txn), unsigned(alias_txn));
+    return true;
+}
+static bool bb_voice_alias_reply(uint32_t dst_port, uint32_t src_node, uint32_t src_port,
+                                 const uint8_t *sdu, uint32_t size,
+                                 struct cbq_result *result, uint8_t *out, uint32_t room)
+{
+    (void)src_port;
+    if (!native_xigua_voice2[0] || dst_port < CBQ_PORT_BASE ||
+        dst_port >= CBQ_PORT_BASE + CBQ_MAX_CLIENTS) return false;
+    const uint32_t primary = dst_port - CBQ_PORT_BASE;
+    if (!sdu || size < CBQ_SDU_HDR || sdu[0] != CBQ_QMI_RESPONSE) return false;
+    const uint16_t txn = cbq_rd16(sdu + 1);
+    const uint16_t msg = cbq_rd16(sdu + 3);
+    const uint32_t now = bb_now_ms();
+    for (unsigned i = 0; i < BB_VOICE_ALIAS_TXNS; ++i) {
+        auto &e = bb_voice_alias_txns[i];
+        if (!e.used) continue;
+        if (int32_t(now - e.deadline_ms) >= 0) { e.used = 0; continue; }
+        if (e.primary_slot != primary || e.alias_txn != txn || e.msg != msg) continue;
+        e.used = 0;
+        const unsigned alias = e.alias_slot;
+        if (alias >= CBQ_MAX_CLIENTS || !bb_voice_alias_slot_current(alias) ||
+            bb_voice_alias_gen[alias] != e.alias_gen) {
+            ++bb_voice_alias_stats[4];
+            return true;
+        }
+        const struct cbq_result ar = cbq_from_modem(&bb_qmux, CBQ_PORT_BASE + alias, src_node, sdu, size, out, room);
+        if (ar.kind != CBQ_TO_HOST) {
+            ++bb_voice_alias_stats[4];
+            *result = ar;
+            return true;
+        }
+        out[CBQ_HDR + 1] = uint8_t(e.host_txn & 0xffu);
+        out[CBQ_HDR + 2] = uint8_t((e.host_txn >> 8) & 0xffu);
+        *result = ar;
+        ++bb_voice_alias_stats[2];
+        static uint32_t reply_logs;
+        if (reply_logs++ < 48u)
+            printf("COACHZ voice: alias reply slot %u cid %u msg 0x%x txn %u->%u\n",
+                   alias, unsigned(ar.cid), unsigned(msg), unsigned(txn), unsigned(e.host_txn));
+        return true;
+    }
+    return false;
+}
 #include "../ims/QcomSystemCall.inc"
 #include "MarbleVoiceFormatter.inc"
 static void mvPoll() {
@@ -148,6 +339,7 @@ static void bb_voice_bind_sent(const cbq_result &r, const uint8_t *original, con
       }
     }
     if (cbd_rd16(original + 3)!=0x44) {mvSent(slot,r,wire);return;}
+    bb_voice_alias_unbind(slot);
     mvDrop(slot);
     if (native_xigua_voice2[0] && r.len == 11 && wire[0]==CBQ_QMI_REQUEST &&
         cbd_rd16(wire+5)==4 && cbd_rd16(wire+3)==0x44 && wire[7] == 1 && cbd_rd16(wire + 8) == 1 && wire[10] <= 1) {
@@ -160,6 +352,7 @@ static void bb_voice_bind_sent(const cbq_result &r, const uint8_t *original, con
 
 static void bb_voice_peer_removed(uint32_t node, uint32_t port)
 {
+    bb_voice_alias_reset_all();
     for (unsigned slot=0;slot<CBQ_MAX_CLIENTS;++slot) {
         const auto &b=bb_voice_bindings[slot];
         if (b.node==node && b.port==port) mvDrop(slot);
