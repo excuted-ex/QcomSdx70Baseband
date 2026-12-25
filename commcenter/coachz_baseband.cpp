@@ -134,6 +134,7 @@ void coachz_baseband_del_server(uint32_t service, uint32_t node, uint32_t port);
 int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size);
 void coachz_baseband_poll(void);
 void coachz_baseband_report(unsigned second);
+void xigua_mpss_fatal_clear(const char *why);
 }
 
 // ------------------------------------------------------------------ device tree
@@ -440,6 +441,36 @@ static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
       if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
     }
     return;
+  }
+  /* The modem QMI Voice service accepts four bound clients (2 internal
+     MTCalls + 2 host). Forwarding the third host Bind Subscription makes the
+     modem return CLIENT_IDS_EXHAUSTED and then stop servicing its QRTR port
+     (port 65 flow stall -> ATCS_TIMEOUT -> hard reset). Keep one live host
+     binding per subscription; reject further binds locally with the same QMI
+     error so CommCenter gets an immediate answer instead of timing out. */
+  if (native_xigua_voice2[0] && r.service == 9u && r.channel < CBQ_CHANNELS &&
+      sdu && r.len == 11u && sdu[0] == CBQ_QMI_REQUEST &&
+      cbd_rd16(sdu + 3) == 0x44u && sdu[7] == 1u && cbd_rd16(sdu + 8) == 1u && sdu[10] <= 1u) {
+    const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    const unsigned sub = sdu[10];
+    bool taken = false;
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+      if (i == slot) continue;
+      const auto &c = bb_qmux.client[i];
+      if (!c.used || c.channel >= CBQ_CHANNELS || c.service != 9u) continue;
+      const auto &b = bb_voice_bindings[i];
+      if (b.state != VoiceBindingState::Unbound && b.sub == sub && mvCurrent(i)) { taken = true; break; }
+    }
+    if (taken) {
+      static uint32_t guard_logs;
+      if (guard_logs++ < 48u)
+        printf("COACHZ voice: bind guard cid %u sub %u -> local QMI_ERR_CLIENT_IDS_EXHAUSTED (slot cap)\n",
+               unsigned(r.cid), sub);
+      const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, CBQ_ERR_CLIENT_IDS_EXHAUSTED,
+                                            nullptr, 0, bb_out, BB_FRAME_MAX);
+      if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+      return;
+    }
   }
   const struct cbd_fix f = cbd_endpoint_fix(r.service, sdu, r.len, bb_fix, sizeof bb_fix);
   if (!f.len) {
@@ -1482,6 +1513,7 @@ public:
       bb_flush(CBH_SAHARA);
     }
     IOLockUnlock(bb_lock);
+    if (!result && (reset || selector == CBC_POWER)) xigua_mpss_fatal_clear("commcenter-reset");
     if (needKick) xigua_baseband_tx_kick();
     if (result == CBC_UNSUPPORTED) printf("COACHZ baseband: AppleBaseband selector %u unsupported\n", selector);
     for (uint32_t i = 0; i < nout; i++) args->scalarOutput[i] = out[i];

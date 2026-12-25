@@ -326,6 +326,8 @@ static QcomQmp gQmp;
 static QcomGlink gGlink;
 static QcomGlinkChannel *gIpcrtrCh;
 static volatile uint32_t gGlinkUp;
+static volatile uint32_t gGlinkRecover;
+static volatile uint32_t gMpssFatalMuted;
 static uint8_t gLookupSent;
 static uint32_t gAnnouncedHellos;
 static uint64_t gLookupAtMs;
@@ -930,7 +932,8 @@ static void pollSmp2p()
         gLastSmp2pVal = val;
         gSmp2pTransitions++;
     }
-    const bool fatalNow = (val & kSmp2pFatal) != 0u;
+    const bool rawFatal = (val & kSmp2pFatal) != 0u;
+    const bool fatalNow = rawFatal && !__atomic_load_n(&gMpssFatalMuted, __ATOMIC_ACQUIRE);
     const bool wasFatal = (__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE) & kFatal) != 0u;
     if (fatalNow) __atomic_fetch_or(&gSlave, kFatal, __ATOMIC_RELEASE);
     if (fatalNow && (!wasFatal || !gCrashReasonRead)) {
@@ -944,6 +947,17 @@ static void pollSmp2p()
         reconcileControl();
         syncDiagAndPublish(true);
     }
+    if (!fatalNow && wasFatal) {
+        /* The modem restarted and cleared SMP2P_FATAL: release the sticky TX
+           block and rebuild GLINK/QRTR so the next boot can complete its
+           handshake instead of leaving CommCenter in a Baseband Crash loop. */
+        __atomic_fetch_and(&gSlave, ~kFatal, __ATOMIC_ACQ_REL);
+        gCrashReasonRead = false;
+        __atomic_store_n(&gGlinkRecover, 1u, __ATOMIC_RELEASE);
+        IOLog("[sdx70] MPSS fatal cleared (SMP2P 0x%x); GLINK/QRTR recovery queued\n", val);
+    }
+    if (!rawFatal && __atomic_load_n(&gMpssFatalMuted, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&gMpssFatalMuted, 0u, __ATOMIC_RELEASE);
 
     /* Release APPS_RSC cx.lvl & mss.lvl proxy votes once MPSS asserts SMP2P handover
      * (bit 2, matching Linux qcom_q6v5_pas.c and AdspProbe.cpp), or on fatal crash. */
@@ -3104,6 +3118,29 @@ static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t 
     qrtr_receive(&gQrtr, data, len);
 }
 
+/* After an MPSS fatal the modem reboots from Sahara with fresh GLINK FIFOs.
+   Rebuild the host endpoint and reopen IPCRTR so onGlinkState(up) runs again;
+   otherwise gGlink stays "up" over the dead session and QRTR never re-hellos. */
+static void resetGlinkForRecovery(const char *why)
+{
+    if (!gIpcrtrIntents || !gGlink.tx.data || !gGlink.rx.data || !gIpcrtrCh) return;
+    const QcomGlinkFifo tx = gGlink.tx;
+    const QcomGlinkFifo rx = gGlink.rx;
+    if (__atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE)) onGlinkState(nullptr, gIpcrtrCh, 0);
+    __atomic_store_n(&gGlinkUp, 0u, __ATOMIC_RELEASE);
+    qcom_glink_init(&gGlink, tx, rx, ipccRingGlink, nullptr);
+    static const QcomGlinkClient client = { onGlinkState, onGlinkRx };
+    gIpcrtrCh = qcom_glink_channel(&gGlink, "IPCRTR",
+                                   QCOM_SDX70_IPCRTR_INTENT_SIZE,
+                                   QCOM_SDX70_IPCRTR_INTENT_COUNT,
+                                   gIpcrtrIntents, &client, nullptr, 1);
+    gLookupSent = 0;
+    gAnnouncedHellos = 0;
+    gLookupAtMs = 0;
+    IOLog("[sdx70] GLINK/QRTR endpoint reset for recovery (%s) ch=%d\n",
+          why ? why : "fatal-recovery", gIpcrtrCh ? 1 : 0);
+}
+
 /* One destination at its credit high watermark must not block the shared TX queue: it is skipped and
    rotated behind the other destinations, and its stale entries are dropped. If its RESUME_TX never comes
    (the peer's port stopped reading), qrtr_flow_tick releases the credit so a later packet asks again. */
@@ -3328,6 +3365,9 @@ static void mpssWorkerMain(void *, wait_result_t)
         (void)__atomic_exchange_n(&gWakeFlags, 0u, __ATOMIC_SEQ_CST);
 
         pollSmp2p();
+        if (!(__atomic_load_n(&gSlave, __ATOMIC_ACQUIRE) & kFatal) &&
+            __atomic_exchange_n(&gGlinkRecover, 0u, __ATOMIC_ACQ_REL))
+            resetGlinkForRecovery("fatal-recovery");
         if (qcom_glink_poll(&gGlink) == QcomGlinkCorrupt &&
             __atomic_load_n(&gGlinkUp, __ATOMIC_ACQUIRE)) {
             onGlinkState(nullptr, gIpcrtrCh, 0);
@@ -3436,6 +3476,18 @@ static void mpssWorkerMain(void *, wait_result_t)
 extern "C" void coachz_modem_data_receiver(void (*receiver)(uint32_t, const uint8_t *, uint32_t, uint32_t))
 {
     gDataReceiver = receiver;
+}
+
+/* A host-requested modem reset/power cycle ends the crash epoch even if the
+   modem's SMP2P_FATAL bit is still set while it restarts. */
+extern "C" void xigua_mpss_fatal_clear(const char *why)
+{
+    if (!(__atomic_fetch_and(&gSlave, ~kFatal, __ATOMIC_ACQ_REL) & kFatal)) return;
+    __atomic_store_n(&gMpssFatalMuted, 1u, __ATOMIC_RELEASE);
+    gCrashReasonRead = false;
+    __atomic_store_n(&gGlinkRecover, 1u, __ATOMIC_RELEASE);
+    IOLog("[sdx70] MPSS fatal latch cleared by %s (SMP2P 0x%x); GLINK/QRTR recovery queued\n",
+          why ? why : "host-reset", gLastSmp2pVal);
 }
 
 extern "C" void fuxi_modem_ipcc_id(uint32_t id)
